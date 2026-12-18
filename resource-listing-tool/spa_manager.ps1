@@ -13,7 +13,6 @@
     ./spa_manager.ps1 -Level INFO               # Set debug logging level (TRACE, DEBUG, INFO, WARNING, ERROR, CRITICAL)
     ./spa_manager.ps1 -List                     # Discover and list resources (with detailed individual queries)
     ./spa_manager.ps1 -List -Quick              # Discover and list resources (quick mode, list data only)
-    ./spa_manager.ps1 -List -Id 'id1' -Id 'id2' # Discover and list resources (with specific IDs)
     ./spa_manager.ps1 -List -ExtractLocals      # Discover and hoist shared users / resource locations into a locals block
     ./spa_manager.ps1 -Plan                     # Run Terraform plan
     ./spa_manager.ps1 -Apply                    # Run terraform apply after plan
@@ -101,10 +100,6 @@ param(
     [Alias('e')]
     [string[]]$Enable = @(),
 
-    [Parameter()]
-    [Alias('i')]
-    [string[]]$Id = @(),
-
     # Not a parameter set member on purpose: it composes with -List.
     [Parameter()]
     [Alias('el')]
@@ -136,7 +131,7 @@ terraform {{
   required_providers {{
     citrixspa = {{
       source  = "registry.terraform.io/citrix/citrixspa"
-      version = "1.2.1"
+      version = "1.2.2"
     }}
   }}
 }}
@@ -643,6 +638,27 @@ $script:ListDetailsEnabled = $true
 # Plan output path
 $script:PlanOutput = $null
 
+# Scratch directories for discovery (Initialize-DiscoveryDir) and for staged
+# output (Publish-GeneratedFiles); the lock serialises -List runs per WorkDir.
+$script:DiscoveryDir = $null
+$script:DiscoveryVarFiles = @()
+$script:OutputDir = $null
+$script:ToolDirMarker = '.spa-manager-scratch'
+$script:LockFileName = '.spa-manager.lock'
+$script:PublishJournal = 'publish.json'
+$script:WorkDirLock = $null
+
+# Discovery queries attempted in this run (disabled types attempt none)
+$script:QueriesAttempted = 0
+
+# Runs one terraform command in the current directory. A scriptblock so the
+# offline tests can swap in a fake and exercise the query path without terraform.
+$script:QueryTerraformRunner = {
+    param([string[]]$TfArgs)
+    $output = & terraform @TfArgs 2>&1
+    return @{ ExitCode = $LASTEXITCODE; Output = $output }
+}
+
 # =============================================================================
 # HELPER FUNCTIONS - OUTPUT
 # =============================================================================
@@ -847,16 +863,16 @@ function Format-DataSourceConfig {
         # Has format placeholders - apply parameters
         switch ($DataSourceType) {
             'application' {
-                return $template -f $Parameters['item_id']
+                return $template -f (ConvertTo-EscapedTerraformString $Parameters['item_id'])
             }
             'access_policy' {
-                return $template -f $Parameters['item_id']
+                return $template -f (ConvertTo-EscapedTerraformString $Parameters['item_id'])
             }
             'security_group' {
-                return $template -f $Parameters['item_id']
+                return $template -f (ConvertTo-EscapedTerraformString $Parameters['item_id'])
             }
             'routing_domain' {
-                return $template -f $Parameters['item_fqdn']
+                return $template -f (ConvertTo-EscapedTerraformString $Parameters['item_fqdn'])
             }
             'applications_all' {
                 return $template -f $Parameters['limit_config']
@@ -877,7 +893,7 @@ function Format-DataSourceConfig {
                 return $template -f $Parameters['limit_config']
             }
             'session_policy' {
-                return $template -f $Parameters['item_id']
+                return $template -f (ConvertTo-EscapedTerraformString $Parameters['item_id'])
             }
             'session_policies_all' {
                 return $template -f $Parameters['limit_config']
@@ -1180,145 +1196,591 @@ function Get-LimitConfig {
     return "  limit = $($script:LimitValue)"
 }
 
+function Test-IsTrue {
+    <#
+    .SYNOPSIS
+        The one success rule for step results: exactly [bool] $true
+
+    .DESCRIPTION
+        An uncaptured call inside a step leaks into its output, so a step can
+        return @($false, $true), which PowerShell reads as true. Only a single
+        boolean $true counts as success.
+    #>
+    param($Value)
+    return ($Value -is [bool]) -and $Value
+}
+
+function Get-UserDataDir {
+    <#
+    .SYNOPSIS
+        WorkDir's terraform data directory (.terraform, or TF_DATA_DIR)
+    #>
+    if ($env:TF_DATA_DIR) {
+        if ([System.IO.Path]::IsPathRooted($env:TF_DATA_DIR)) { return $env:TF_DATA_DIR }
+        return Join-Path $script:WorkDir $env:TF_DATA_DIR
+    }
+    return Join-Path $script:WorkDir '.terraform'
+}
+
+function Get-VarFileArguments {
+    <#
+    .SYNOPSIS
+        -var-file arguments for every variables file terraform would load in WorkDir
+
+    .DESCRIPTION
+        Discovery runs outside WorkDir's root, so the files terraform loads
+        automatically there are passed by path (in terraform's own order)
+        instead of being copied: credentials are never duplicated.
+    #>
+    $files = @()
+    foreach ($name in @('terraform.tfvars', 'terraform.tfvars.json')) {
+        $path = Join-Path $script:WorkDir $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $files += $path }
+    }
+    # Terraform loads *.auto.tfvars(.json), hidden ones too, matched case-sensitively, in ordinal name order
+    [string[]]$auto = @(Get-ChildItem -LiteralPath $script:WorkDir -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name.EndsWith('.auto.tfvars', [System.StringComparison]::Ordinal) -or
+            $_.Name.EndsWith('.auto.tfvars.json', [System.StringComparison]::Ordinal) } |
+        ForEach-Object { $_.Name })
+    [System.Array]::Sort($auto, [System.StringComparer]::Ordinal)
+    $files += @($auto | ForEach-Object { Join-Path $script:WorkDir $_ })
+    return @($files | ForEach-Object { "-var-file=$_" })
+}
+
+function New-ToolScratchDir {
+    <#
+    .SYNOPSIS
+        Create a uniquely named, marked scratch directory inside WorkDir
+
+    .DESCRIPTION
+        Terraform never loads subdirectories of its root module, so nothing in
+        here is seen by plans in WorkDir. The marker lets Remove-StaleToolDirs
+        delete only directories this tool created.
+    #>
+    param([string]$Kind)
+    $dir = Join-Path $script:WorkDir ".spa-$Kind-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+    Set-Content -LiteralPath (Join-Path $dir $script:ToolDirMarker) -Value 'created by spa_manager.ps1; safe to delete' -Encoding UTF8
+    return $dir
+}
+
+function Remove-ToolScratchDir {
+    param([string]$Path)
+    if ($Path -and (Test-Path -LiteralPath (Join-Path $Path $script:ToolDirMarker) -PathType Leaf)) {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Enter-WorkDirLock {
+    <#
+    .SYNOPSIS
+        Take the WorkDir lock that serialises -List / -Clean ($false if it cannot be taken)
+
+    .DESCRIPTION
+        An exclusive handle on .spa-manager.lock, released by Exit-WorkDirLock
+        or by the OS when the process dies, so a killed run never leaves a
+        stale lock. While it is held, no other run uses a scratch directory.
+    #>
+    $path = Join-Path $script:WorkDir $script:LockFileName
+    try {
+        $script:WorkDirLock = [System.IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None')
+        return $true
+    }
+    catch {
+        Write-ErrorMessage "Could not lock $($script:WorkDir) ($path): $($_.Exception.GetBaseException().Message). If another spa_manager.ps1 run is using it, wait for it to finish"
+        return $false
+    }
+}
+
+function Invoke-WithWorkDirLock {
+    <#
+    .SYNOPSIS
+        Run -Plan / -Apply / -Update / -Validate holding the WorkDir lock ($false if busy or half-published)
+
+    .DESCRIPTION
+        Without the lock, a -Plan during a -List could write a tfplan for the
+        old files after -List deleted it, or read files while they are swapped.
+    #>
+    param([scriptblock]$Action)
+    if (-not (Enter-WorkDirLock)) { return $false }
+    try {
+        if (-not (Test-NoInterruptedPublish)) { return $false }
+        return (& $Action)
+    }
+    finally { Exit-WorkDirLock }
+}
+
+function Exit-WorkDirLock {
+    if ($script:WorkDirLock) {
+        $script:WorkDirLock.Dispose()
+        $script:WorkDirLock = $null
+    }
+}
+
+function Remove-StaleToolDirs {
+    <#
+    .SYNOPSIS
+        Remove scratch directories a killed run left behind (only marked ones)
+
+    .DESCRIPTION
+        Call only while holding the WorkDir lock: then no marked directory can
+        belong to a live run.
+    #>
+    Get-ChildItem -LiteralPath $script:WorkDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\.spa-(discovery|output)-[0-9a-f]{32}$' } |
+        ForEach-Object { Remove-ToolScratchDir -Path $_.FullName }
+}
+
+function Invoke-InDiscoveryDir {
+    <#
+    .SYNOPSIS
+        Run one terraform command in the discovery directory, with its own data
+        directory and the default workspace
+    #>
+    param([string[]]$TfArgs)
+    $names = @('TF_DATA_DIR', 'TF_WORKSPACE', 'TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR')
+    $saved = @{}
+    foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+    Push-Location -LiteralPath $script:DiscoveryDir
+    try {
+        # Relative CLI config / plugin cache paths mean WorkDir, as for -Plan / -Apply
+        foreach ($name in @('TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR')) {
+            $value = $saved[$name]
+            if ($value -and -not [System.IO.Path]::IsPathRooted($value)) {
+                [Environment]::SetEnvironmentVariable($name, (Join-Path $script:WorkDir $value))
+            }
+        }
+        $env:TF_DATA_DIR = Join-Path $script:DiscoveryDir '.terraform'
+        $env:TF_WORKSPACE = $null
+        return & $script:QueryTerraformRunner $TfArgs
+    }
+    finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        Pop-Location
+    }
+}
+
+function Initialize-DiscoveryDir {
+    <#
+    .SYNOPSIS
+        Create and initialise the scratch root module discovery queries run in
+
+    .DESCRIPTION
+        Holds a copy of provider.tf (and the lock file) plus one query at a
+        time, with its own data directory and local state. WorkDir's other .tf
+        files, its state, workspace and backend are never involved, so a
+        leftover or broken spa_resources.tf / imports.tf, a selected workspace
+        or a remote backend cannot change what a query reads. The provider
+        WorkDir's init installed is reused (-plugin-dir), so nothing is
+        downloaded again.
+    #>
+    $providerTf = Join-Path $script:WorkDir 'provider.tf'
+    if (-not (Test-Path -LiteralPath $providerTf -PathType Leaf)) {
+        Write-ErrorMessage "provider.tf not found in $($script:WorkDir); run -Setup or -List"
+        return $false
+    }
+    try {
+        $script:DiscoveryVarFiles = @(Get-VarFileArguments)
+        $script:DiscoveryDir = New-ToolScratchDir -Kind 'discovery'
+        Copy-Item -LiteralPath $providerTf -Destination $script:DiscoveryDir -ErrorAction Stop
+        $lock = Join-Path $script:WorkDir '.terraform.lock.hcl'
+        if (Test-Path -LiteralPath $lock -PathType Leaf) {
+            Copy-Item -LiteralPath $lock -Destination $script:DiscoveryDir -ErrorAction Stop
+        }
+        $initArgs = @('init', '-input=false', '-no-color')
+        $providers = Join-Path (Get-UserDataDir) 'providers'
+        if (Test-Path -LiteralPath $providers -PathType Container) {
+            $initArgs += "-plugin-dir=$providers"
+        }
+        $run = Invoke-InDiscoveryDir -TfArgs $initArgs
+        if ($run.ExitCode -ne 0) {
+            Write-ErrorMessage "Terraform init for discovery failed: $($run.Output)"
+            Remove-DiscoveryDir
+            return $false
+        }
+        return $true
+    }
+    catch {
+        Write-ErrorMessage "Could not prepare the discovery directory: $_"
+        Remove-DiscoveryDir
+        return $false
+    }
+}
+
+function Remove-DiscoveryDir {
+    Remove-ToolScratchDir -Path $script:DiscoveryDir
+    $script:DiscoveryDir = $null
+    $script:DiscoveryVarFiles = @()
+}
+
+function Invoke-DiscoveryQuery {
+    <#
+    .SYNOPSIS
+        Apply one query config in the discovery directory and return its output
+
+    .DESCRIPTION
+        The value is read from the output the config itself declares, never by
+        guessing among whatever outputs exist, and the scratch state is
+        cleared before each query, so one query can never return another's data.
+
+    .OUTPUTS
+        @{ Ok = $true; Value = <output value> } or @{ Ok = $false; Error = <message> }
+    #>
+    param(
+        [string]$ConfigContent,
+        [string]$LogName
+    )
+
+    $outputMatch = [regex]::Match($ConfigContent, 'output\s+"([^"]+)"')
+    if (-not $outputMatch.Success) {
+        return @{ Ok = $false; Error = 'query config declares no output' }
+    }
+    $outputName = $outputMatch.Groups[1].Value
+    if (-not $script:DiscoveryDir) {
+        return @{ Ok = $false; Error = 'discovery directory not initialised' }
+    }
+
+    $queryTf = Join-Path $script:DiscoveryDir 'query.tf'
+    $stateFiles = @('terraform.tfstate', 'terraform.tfstate.backup') | ForEach-Object { Join-Path $script:DiscoveryDir $_ }
+    try {
+        foreach ($path in $stateFiles) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        Set-Content -LiteralPath $queryTf -Value $ConfigContent -Encoding UTF8 -ErrorAction Stop
+
+        if ($script:DebugMode) {
+            $env:TF_LOG_PROVIDER = $script:DebugLevel
+            $env:TF_LOG_PATH = Join-Path $script:WorkDir $LogName
+        }
+
+        $apply = Invoke-InDiscoveryDir -TfArgs (@('apply', '-auto-approve', '-input=false', '-no-color') + $script:DiscoveryVarFiles)
+        if ($apply.ExitCode -ne 0) {
+            return @{ Ok = $false; Error = "terraform apply failed: $($apply.Output)" }
+        }
+        $output = Invoke-InDiscoveryDir -TfArgs @('output', '-json', '-no-color')
+        if ($output.ExitCode -ne 0) {
+            return @{ Ok = $false; Error = "terraform output failed: $($output.Output)" }
+        }
+        try {
+            $outputs = ($output.Output -join "`n") | ConvertFrom-Json -Depth 100 -ErrorAction Stop
+        }
+        catch {
+            return @{ Ok = $false; Error = "could not parse terraform output JSON: $_" }
+        }
+        if ($null -eq $outputs -or -not ($outputs.PSObject.Properties.Name -contains $outputName)) {
+            return @{ Ok = $false; Error = "terraform output has no '$outputName'" }
+        }
+        return @{ Ok = $true; Value = $outputs.$outputName.value }
+    }
+    catch {
+        return @{ Ok = $false; Error = "$_" }
+    }
+    finally {
+        foreach ($path in @($queryTf) + $stateFiles) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Remove-FileVerified {
+    <#
+    .SYNOPSIS
+        Delete one file and confirm it is gone ($false, with an error, if not)
+    #>
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        return $true
+    }
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    }
+    catch {
+        Write-ErrorMessage "Could not delete ${Path}: $_"
+    }
+    if (Test-Path -LiteralPath $Path) {
+        Write-ErrorMessage "$Path still exists; delete it and re-run -List"
+        return $false
+    }
+    return $true
+}
+
+function Get-ActiveStateTarget {
+    <#
+    .SYNOPSIS
+        Where WorkDir's active state lives: a local file, or a non-local backend
+
+    .DESCRIPTION
+        Follows terraform: TF_WORKSPACE, else the workspace 'terraform workspace
+        select' recorded, else default; the backend recorded by init (a local
+        backend's path / workspace_dir are honoured).
+
+    .OUTPUTS
+        @{ Remote = $false; Path; Workspace } or @{ Remote = $true; Backend }
+    #>
+    $dataDir = Get-UserDataDir
+    $backendType = 'local'
+    $config = $null
+    $backendFile = Join-Path $dataDir 'terraform.tfstate'
+    if (Test-Path -LiteralPath $backendFile -PathType Leaf) {
+        try {
+            $backend = Get-Content -LiteralPath $backendFile -Raw | ConvertFrom-Json -ErrorAction Stop
+            if ($backend.backend.type) {
+                $backendType = $backend.backend.type
+                $config = $backend.backend.config
+            }
+        }
+        catch {
+            $backendType = 'unknown'
+        }
+    }
+    if ($backendType -ne 'local') {
+        return @{ Remote = $true; Backend = $backendType }
+    }
+
+    $workspace = 'default'
+    $environmentFile = Join-Path $dataDir 'environment'
+    if ($env:TF_WORKSPACE) {
+        $workspace = $env:TF_WORKSPACE
+    }
+    elseif (Test-Path -LiteralPath $environmentFile -PathType Leaf) {
+        $selected = (Get-Content -LiteralPath $environmentFile -Raw).Trim()
+        if ($selected) { $workspace = $selected }
+    }
+
+    $resolve = { param($p) if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $script:WorkDir $p } }
+    # Workspace names are case-sensitive: 'Default' is not the default workspace
+    if ($workspace -ceq 'default') {
+        $path = if ($config -and $config.path) { & $resolve $config.path } else { Join-Path $script:WorkDir 'terraform.tfstate' }
+    }
+    else {
+        $wsDir = if ($config -and $config.workspace_dir) { & $resolve $config.workspace_dir } else { Join-Path $script:WorkDir 'terraform.tfstate.d' }
+        $path = Join-Path (Join-Path $wsDir $workspace) 'terraform.tfstate'
+    }
+    return @{ Remote = $false; Path = $path; Workspace = $workspace }
+}
+
+function Get-GeneratedFilePath {
+    <#
+    .SYNOPSIS
+        Path a generated file is written to (staging directory during -List)
+    #>
+    param([string]$Name)
+    $dir = if ($script:OutputDir) { $script:OutputDir } else { $script:WorkDir }
+    return Join-Path $dir $Name
+}
+
+function Publish-GeneratedFiles {
+    <#
+    .SYNOPSIS
+        Replace spa_resources.tf / imports.tf and drop the active state, all or nothing
+
+    .DESCRIPTION
+        migrate.ps1 runs -List then -Apply in one directory for two tenants, so
+        state describing the previous export must not outlive it. Only the
+        active workspace's state goes; other workspaces, backups and copies
+        stay. A non-local backend's state cannot be reset here: warn.
+
+        The planned moves are journalled and the directory unmarked before the
+        first move, so a failure, or a run killed half-way, is rolled back
+        (Restore-PublishJournal): WorkDir ends with either the complete new
+        output and no state, or exactly what it had before.
+
+    .OUTPUTS
+        @{ Ok = $true } or @{ Ok = $false; Restored = <bool> }
+    #>
+    param([string]$From)
+    $state = Get-ActiveStateTarget
+    $entries = @()
+    if ($state.Remote) {
+        Write-WarningMessage "WorkDir uses the '$($state.Backend)' backend; its state was NOT reset. If it describes another tenant or an older export, the next plan will show destroys"
+    }
+    else {
+        $entries += [ordered]@{ Path = $state.Path; Backup = 'previous.tfstate'; Source = $null }
+    }
+    foreach ($name in @('spa_resources.tf', 'imports.tf')) {
+        $entries += [ordered]@{ Path = (Join-Path $script:WorkDir $name); Backup = "previous-$name"; Source = $name }
+    }
+    foreach ($entry in $entries) { $entry.HadOriginal = [bool](Test-Path -LiteralPath $entry.Path) }
+
+    try {
+        ConvertTo-Json -InputObject @($entries) -Depth 5 | Set-Content -LiteralPath (Join-Path $From $script:PublishJournal) -Encoding UTF8 -ErrorAction Stop
+        Remove-Item -LiteralPath (Join-Path $From $script:ToolDirMarker) -Force -ErrorAction Stop
+    }
+    catch {
+        Write-ErrorMessage "Could not prepare publishing: $($_.Exception.Message)"
+        return @{ Ok = $false; Restored = $true }
+    }
+
+    try {
+        foreach ($entry in $entries) {
+            if ($entry.HadOriginal) { [System.IO.File]::Move($entry.Path, (Join-Path $From $entry.Backup)) }
+            if ($entry.Source) { [System.IO.File]::Move((Join-Path $From $entry.Source), $entry.Path) }
+        }
+    }
+    catch {
+        Write-ErrorMessage "Could not replace the generated files or the state: $($_.Exception.Message)"
+        return @{ Ok = $false; Restored = (Restore-PublishJournal -Dir $From) }
+    }
+    # Committed: retire the journal before anything else, so no later failure or
+    # interrupted cleanup can make this directory look like a pending rollback
+    if (-not (Complete-PublishJournal -Dir $From)) {
+        return @{ Ok = $false; Restored = (Restore-PublishJournal -Dir $From) }
+    }
+    return @{ Ok = $true }
+}
+
+function Complete-PublishJournal {
+    <#
+    .SYNOPSIS
+        Close a publish (committed or rolled back): delete its journal, then mark the directory disposable
+    #>
+    param([string]$Dir)
+    try {
+        Remove-Item -LiteralPath (Join-Path $Dir $script:PublishJournal) -Force -ErrorAction Stop
+    }
+    catch {
+        Write-ErrorMessage "Could not remove the publish journal in ${Dir}: $($_.Exception.Message)"
+        return $false
+    }
+    Set-Content -LiteralPath (Join-Path $Dir $script:ToolDirMarker) -Value 'created by spa_manager.ps1; safe to delete' -Encoding UTF8 -ErrorAction SilentlyContinue
+    return $true
+}
+
+function Restore-PublishJournal {
+    <#
+    .SYNOPSIS
+        Roll back a failed or interrupted publish from its journal ($false if anything could not be)
+
+    .DESCRIPTION
+        Newest first: a moved-aside original is copied back over whatever
+        replaced it; a new file placed where nothing existed is removed. Copies
+        keep the previous* files until the journal is gone, so an interrupted
+        or partly failed rollback can simply be run again. Once all of it is
+        back, the journal is deleted and the directory marked disposable.
+    #>
+    param([string]$Dir)
+    try {
+        $entries = @(Get-Content -LiteralPath (Join-Path $Dir $script:PublishJournal) -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch {
+        Write-ErrorMessage "Could not read the publish journal in ${Dir}: $_"
+        return $false
+    }
+    $ok = $true
+    for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+        $entry = $entries[$i]
+        try {
+            $backup = Join-Path $Dir $entry.Backup
+            if ($entry.HadOriginal) {
+                if (Test-Path -LiteralPath $backup -PathType Leaf) {
+                    # Already back (a re-run, or a move that copied but could not delete): leave it
+                    if (-not (Test-SameFileContent -Path $entry.Path -Other $backup)) { [System.IO.File]::Copy($backup, $entry.Path, $true) }
+                }
+                elseif (-not (Test-Path -LiteralPath $entry.Path) -or
+                    ($entry.Source -and -not (Test-Path -LiteralPath (Join-Path $Dir $entry.Source)))) {
+                    # The original was moved aside, but its copy is gone
+                    Write-ErrorMessage "The previous copy of $($entry.Path) ($($entry.Backup)) is missing"
+                    $ok = $false
+                }
+            }
+            elseif ($entry.Source -and -not (Test-Path -LiteralPath (Join-Path $Dir $entry.Source)) -and (Test-Path -LiteralPath $entry.Path -PathType Leaf)) {
+                [System.IO.File]::Delete($entry.Path)
+            }
+        }
+        catch {
+            Write-ErrorMessage "Could not restore $($entry.Path): $($_.Exception.Message)"
+            $ok = $false
+        }
+    }
+    if ($ok) { $ok = Complete-PublishJournal -Dir $Dir }
+    return $ok
+}
+
+function Test-SameFileContent {
+    param([string]$Path, [string]$Other)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $a = [System.IO.File]::ReadAllBytes($Path)
+        $b = [System.IO.File]::ReadAllBytes($Other)
+        return [System.Linq.Enumerable]::SequenceEqual($a, $b)
+    }
+    catch { return $false }
+}
+
+function Get-InterruptedPublishDirs {
+    <#
+    .SYNOPSIS
+        Output directories whose publish neither committed nor rolled back (journal, no marker)
+    #>
+    return @(Get-ChildItem -LiteralPath $script:WorkDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\.spa-output-[0-9a-f]{32}$' -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName $script:PublishJournal) -PathType Leaf) -and
+            -not (Test-Path -LiteralPath (Join-Path $_.FullName $script:ToolDirMarker)) } |
+        ForEach-Object { $_.FullName })
+}
+
+function Restore-InterruptedPublish {
+    <#
+    .SYNOPSIS
+        Roll back what a killed -List left half-published (call while holding the WorkDir lock)
+    #>
+    foreach ($dir in Get-InterruptedPublishDirs) {
+        Write-WarningMessage "A previous -List was interrupted while replacing spa_resources.tf / imports.tf / state; restoring them from $dir"
+        if (-not (Restore-PublishJournal -Dir $dir)) {
+            Write-ErrorMessage "Could not restore everything; the previous files and state (previous*) are kept in $dir"
+            return $false
+        }
+        Remove-ToolScratchDir -Path $dir
+    }
+    return $true
+}
+
+function Test-NoInterruptedPublish {
+    <#
+    .SYNOPSIS
+        $false (with an error) while a half-published -List output is in WorkDir
+    #>
+    $dirs = @(Get-InterruptedPublishDirs)
+    if ($dirs.Count -gt 0) {
+        Write-ErrorMessage "A -List was interrupted while replacing spa_resources.tf / imports.tf / state ($($dirs -join ', ')); run -List again to restore or regenerate them"
+        return $false
+    }
+    return $true
+}
+
 function Invoke-TerraformQuery {
     <#
     .SYNOPSIS
-        Run terraform with given configuration and capture output in memory
+        Run one list query and store its output in memory under $DataKey
+
+    .OUTPUTS
+        $true only when the query's own output was read and parsed
     #>
     param(
         [string]$ConfigContent,
         [string]$DataKey
     )
-    
-    # Define temp file path
-    $tempTf = Join-Path $script:WorkDir "temp_$DataKey.tf"
-    
-    try {
-        # Create temporary terraform file
-        Set-Content -Path $tempTf -Value $ConfigContent -Encoding UTF8
-        
-        # Set up environment
-        
-        if ($script:DebugMode) {
-            $env:TF_LOG_PROVIDER = $script:DebugLevel
-            $env:TF_LOG_PATH = Join-Path $script:WorkDir "debug-terraform.log"
-        }
-        
-        # Run terraform apply and capture output
-        Push-Location $script:WorkDir
-        try {
-            $applyResult = & terraform apply -auto-approve 2>&1
-            $applyExitCode = $LASTEXITCODE
-            
-            if ($applyExitCode -ne 0) {
-                Write-WarningMessage "Terraform apply for $DataKey failed: $applyResult"
-                return $false
-            }
-            
-            # Extract the actual data from terraform output
-            $outputResult = & terraform output -json 2>&1
-            $outputExitCode = $LASTEXITCODE
-            
-            if ($outputExitCode -ne 0) {
-                Write-WarningMessage "Terraform output for $DataKey failed: $outputResult"
-                return $false
-            }
-            
-            # Parse the terraform output JSON (use -Depth 100 for nested structures)
-            try {
-                $tfOutputs = $outputResult | ConvertFrom-Json -Depth 100
-                
-                # Extract the specific output we're looking for
-                $outputKey = $null
-                if ($null -ne $tfOutputs.applications_data) { $outputKey = 'applications_data' }
-                elseif ($null -ne $tfOutputs.policies_data) { $outputKey = 'policies_data' }
-                elseif ($null -ne $tfOutputs.groups_data) { $outputKey = 'groups_data' }
-                elseif ($null -ne $tfOutputs.domains_data) { $outputKey = 'domains_data' }
-                elseif ($null -ne $tfOutputs.certificates_data) { $outputKey = 'certificates_data' }
-                elseif ($null -ne $tfOutputs.browser_mode_data) { $outputKey = 'browser_mode_data' }
-                elseif ($null -ne $tfOutputs.hybrid_config_data) { $outputKey = 'hybrid_config_data' }
-                elseif ($null -ne $tfOutputs.terminate_machine_access_data) { $outputKey = 'terminate_machine_access_data' }
-                elseif ($null -ne $tfOutputs.terminate_user_access_data) { $outputKey = 'terminate_user_access_data' }
-                elseif ($null -ne $tfOutputs.session_policies_data) { $outputKey = 'session_policies_data' }
-                
-                if ($outputKey -and $null -ne $tfOutputs.$outputKey) {
-                    # Extract the value from the terraform output structure
-                    $extractedData = $tfOutputs.$outputKey.value
-                    if ($null -eq $extractedData) {
-                        $extractedData = @{}
-                    }
-                    
-                    # Add metadata and store in memory
-                    $finalData = @{
-                        timestamp = (Get-Date).ToString('o')
-                        source = 'terraform_query'
-                    }
-                    
-                    # Merge extracted data into final data
-                    if ($extractedData -is [PSCustomObject]) {
-                        $extractedData.PSObject.Properties | ForEach-Object {
-                            $finalData[$_.Name] = $_.Value
-                        }
-                    }
-                    elseif ($extractedData -is [hashtable]) {
-                        foreach ($key in $extractedData.Keys) {
-                            $finalData[$key] = $extractedData[$key]
-                        }
-                    }
-                    
-                    # Store data in memory
-                    $script:ResourceData[$DataKey] = $finalData
-                    
-                    if ($script:DebugMode) {
-                        Write-Status "Stored data for $DataKey in memory"
-                    }
-                }
-                else {
-                    # Fallback to empty structure
-                    $finalData = @{
-                        timestamp = (Get-Date).ToString('o')
-                        source = 'terraform_query'
-                        note = "No data available for $DataKey"
-                    }
-                    
-                    # Store empty data in memory
-                    $script:ResourceData[$DataKey] = $finalData
-                }
-                
-                if ($script:DebugMode -and $script:VerboseMode) {
-                    Write-Status "Extracted: key=$DataKey"
-                }
-            }
-            catch {
-                Write-WarningMessage "Failed to parse terraform output JSON: $_"
-                $finalData = @{
-                    timestamp = (Get-Date).ToString('o')
-                    source = 'terraform_query'
-                    error = "JSON parse error: $_"
-                }
-                
-                # Store error data in memory
-                $script:ResourceData[$DataKey] = $finalData
-            }
-            
-            return $true
-        }
-        finally {
-            Pop-Location
-        }
-    }
-    catch {
-        Write-ErrorMessage "Failed to run terraform query: $_"
+
+    $script:QueriesAttempted++
+    $result = Invoke-DiscoveryQuery -ConfigContent $ConfigContent -LogName 'debug-terraform.log'
+    if (-not $result.Ok) {
+        Write-WarningMessage "Discovery query for $DataKey failed: $($result.Error)"
         return $false
     }
-    finally {
-        # Clean up temp file
-        if (Test-Path $tempTf) { Remove-Item $tempTf -Force -ErrorAction SilentlyContinue }
-        $planOutputPath = $script:PlanOutput
-        if ($planOutputPath -and (Test-Path $planOutputPath)) { Remove-Item $planOutputPath -Force -ErrorAction SilentlyContinue }
-        $tfstatePath = Join-Path $script:WorkDir "terraform.tfstate"
-        if (Test-Path $tfstatePath) { Remove-Item $tfstatePath -Force -ErrorAction SilentlyContinue }
+
+    $finalData = @{
+        timestamp = (Get-Date).ToString('o')
+        source = 'terraform_query'
     }
+    $extractedData = $result.Value
+    if ($extractedData -is [PSCustomObject]) {
+        $extractedData.PSObject.Properties | ForEach-Object { $finalData[$_.Name] = $_.Value }
+    }
+    elseif ($extractedData -is [hashtable]) {
+        foreach ($key in $extractedData.Keys) { $finalData[$key] = $extractedData[$key] }
+    }
+    $script:ResourceData[$DataKey] = $finalData
+
+    if ($script:DebugMode) {
+        Write-Status "Stored data for $DataKey in memory"
+    }
+    return $true
 }
 
 function Get-IndividualItem {
@@ -1331,116 +1793,34 @@ function Get-IndividualItem {
         [string]$ItemId,
         [string]$ItemName = $null
     )
-    
-    try {
-        # Create temporary terraform file for individual item query
-        $tempTf = Join-Path $script:WorkDir "temp_individual_${ItemType}_${ItemId}.tf"
-        
-        # Generate appropriate data source configuration based on item type
-        $config = $null
-        switch ($ItemType) {
-            'application' {
-                $config = Format-DataSourceConfig -DataSourceType 'application' -Parameters @{ item_id = $ItemId }
-            }
-            'access_policy' {
-                $config = Format-DataSourceConfig -DataSourceType 'access_policy' -Parameters @{ item_id = $ItemId }
-            }
-            'security_group' {
-                $config = Format-DataSourceConfig -DataSourceType 'security_group' -Parameters @{ item_id = $ItemId }
-            }
-            'routing_domain' {
-                # Use fqdn for routing domains (that's what the data source expects)
-                $fqdn = if ($ItemName) { $ItemName } else { $ItemId }
-                $config = Format-DataSourceConfig -DataSourceType 'routing_domain' -Parameters @{ item_fqdn = $fqdn }
-            }
-            'session_policy' {
-                $config = Format-DataSourceConfig -DataSourceType 'session_policy' -Parameters @{ item_id = $ItemId }
-            }
-            default {
-                # Unsupported item type for individual queries
-                if ($script:DebugMode) {
-                    Write-WarningMessage "Individual query not supported for item type: $ItemType"
-                }
-                return $null
-            }
-        }
-        
-        Set-Content -Path $tempTf -Value $config -Encoding UTF8
-        
-        # Set up environment
-        
-        if ($script:DebugMode) {
-            $env:TF_LOG_PROVIDER = $script:DebugLevel
-            $env:TF_LOG_PATH = Join-Path $script:WorkDir "debug-terraform-individual-$ItemType.log"
-        }
-        
-        # Run terraform apply and capture output
-        Push-Location $script:WorkDir
-        try {
-            $applyResult = & terraform apply -auto-approve 2>&1
-            $applyExitCode = $LASTEXITCODE
-            
-            if ($applyExitCode -ne 0) {
-                if ($script:DebugMode) {
-                    Write-WarningMessage "Individual query for $ItemType $ItemId failed: $applyResult"
-                }
-                return $null
-            }
-            
-            # Extract the actual data from terraform output
-            $outputResult = & terraform output -json 2>&1
-            $outputExitCode = $LASTEXITCODE
-            
-            if ($outputExitCode -ne 0) {
-                if ($script:DebugMode) {
-                    Write-WarningMessage "Individual query output for $ItemType $ItemId failed: $outputResult"
-                }
-                return $null
-            }
-            
-            # Parse the terraform output JSON
-            try {
-                $tfOutputs = $outputResult | ConvertFrom-Json -Depth 100
-                
-                if ($null -ne $tfOutputs.item_data) {
-                    $extractedData = $tfOutputs.item_data.value
-                    if ($script:DebugMode) {
-                        Write-Status "Successfully queried individual $ItemType`: $ItemId"
-                    }
-                    return $extractedData
-                }
-                else {
-                    if ($script:DebugMode) {
-                        Write-WarningMessage "No item_data in output for $ItemType`: $ItemId"
-                    }
-                    return $null
-                }
-            }
-            catch {
-                if ($script:DebugMode) {
-                    $context = "$ItemType '$($ItemName ?? $ItemId)' (ID: $ItemId)"
-                    Write-WarningMessage "Failed to parse individual query output JSON for $context`: $_"
-                }
-                return $null
-            }
-        }
-        finally {
-            Pop-Location
-        }
+
+    $config = switch ($ItemType) {
+        'application' { Format-DataSourceConfig -DataSourceType 'application' -Parameters @{ item_id = $ItemId } }
+        'access_policy' { Format-DataSourceConfig -DataSourceType 'access_policy' -Parameters @{ item_id = $ItemId } }
+        'security_group' { Format-DataSourceConfig -DataSourceType 'security_group' -Parameters @{ item_id = $ItemId } }
+        # Routing domains are looked up by fqdn
+        'routing_domain' { Format-DataSourceConfig -DataSourceType 'routing_domain' -Parameters @{ item_fqdn = $(if ($ItemName) { $ItemName } else { $ItemId }) } }
+        'session_policy' { Format-DataSourceConfig -DataSourceType 'session_policy' -Parameters @{ item_id = $ItemId } }
+        default { $null }
     }
-    catch {
+    if (-not $config) {
         if ($script:DebugMode) {
-            Write-WarningMessage "Error in individual query for $ItemType $ItemId`: $_"
+            Write-WarningMessage "Individual query not supported for item type: $ItemType"
         }
         return $null
     }
-    finally {
-        # Clean up
-        $tempTf = Join-Path $script:WorkDir "temp_individual_${ItemType}_${ItemId}.tf"
-        if (Test-Path $tempTf) { Remove-Item $tempTf -Force -ErrorAction SilentlyContinue }
-        $tfstatePath = Join-Path $script:WorkDir "terraform.tfstate"
-        if (Test-Path $tfstatePath) { Remove-Item $tfstatePath -Force -ErrorAction SilentlyContinue }
+
+    $result = Invoke-DiscoveryQuery -ConfigContent $config -LogName "debug-terraform-individual-$ItemType.log"
+    if (-not $result.Ok) {
+        if ($script:DebugMode) {
+            Write-WarningMessage "Individual query for $ItemType '$($ItemName ?? $ItemId)' (ID: $ItemId) failed: $($result.Error)"
+        }
+        return $null
     }
+    if ($script:DebugMode) {
+        Write-Status "Successfully queried individual $ItemType`: $ItemId"
+    }
+    return $result.Value
 }
 
 function Update-ResourceDataWithIndividualQueries {
@@ -1560,38 +1940,20 @@ function Get-Applications {
     .SYNOPSIS
         List applications and generate JSON data
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableApps) {
         return $true
     }
     
     Write-Header "Listing Applications"
     
-    $success = $false
+    $limitConfig = Get-LimitConfig
+    $config = Format-DataSourceConfig -DataSourceType 'applications_all' -Parameters @{ limit_config = $limitConfig }
     
-    if ($Ids -and $Ids.Count -gt 0) {
-        $data = @()
-        for ($i = 0; $i -lt $Ids.Count; $i++) {
-            $data += @{ id = $Ids[$i]; name = "app_$($i+1)" }
-        }
-        $script:ResourceData['applications'] = @{
-            timestamp = (Get-Date).ToString('o')
-            source = 'manual_query'
-            applications = $data
-        }
-        $success = $true
-    }
-    else {
-        $limitConfig = Get-LimitConfig
-        $config = Format-DataSourceConfig -DataSourceType 'applications_all' -Parameters @{ limit_config = $limitConfig }
-        
-        $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'applications'
-    }
+    $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'applications'
     
     if ($success -and $script:QueryIndividualDetails -and $script:DetailsForApps) {
         # Enhance with individual queries
-        Update-ResourceDataWithIndividualQueries -DataKey 'applications'
+        $null = Update-ResourceDataWithIndividualQueries -DataKey 'applications'
     }
     
     return $success
@@ -1602,38 +1964,20 @@ function Get-AccessPolicies {
     .SYNOPSIS
         List access policies and generate JSON data
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnablePolicies) {
         return $true
     }
     
     Write-Header "Listing Access Policies"
     
-    $success = $false
+    $limitConfig = Get-LimitConfig
+    $config = Format-DataSourceConfig -DataSourceType 'access_policies_all' -Parameters @{ limit_config = $limitConfig }
     
-    if ($Ids -and $Ids.Count -gt 0) {
-        $data = @()
-        for ($i = 0; $i -lt $Ids.Count; $i++) {
-            $data += @{ id = $Ids[$i]; name = "policy_$($i+1)" }
-        }
-        $script:ResourceData['access_policies'] = @{
-            timestamp = (Get-Date).ToString('o')
-            source = 'manual_query'
-            access_policies = $data
-        }
-        $success = $true
-    }
-    else {
-        $limitConfig = Get-LimitConfig
-        $config = Format-DataSourceConfig -DataSourceType 'access_policies_all' -Parameters @{ limit_config = $limitConfig }
-        
-        $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'access_policies'
-    }
+    $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'access_policies'
     
     if ($success -and $script:QueryIndividualDetails -and $script:DetailsForPolicies) {
         # Enhance with individual queries
-        Update-ResourceDataWithIndividualQueries -DataKey 'access_policies'
+        $null = Update-ResourceDataWithIndividualQueries -DataKey 'access_policies'
     }
     
     return $success
@@ -1644,38 +1988,20 @@ function Get-SessionPolicies {
     .SYNOPSIS
         List session policies and generate JSON data
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableSessionPolicies) {
         return $true
     }
     
     Write-Header "Listing Session Policies"
     
-    $success = $false
+    $limitConfig = Get-LimitConfig
+    $config = Format-DataSourceConfig -DataSourceType 'session_policies_all' -Parameters @{ limit_config = $limitConfig }
     
-    if ($Ids -and $Ids.Count -gt 0) {
-        $data = @()
-        for ($i = 0; $i -lt $Ids.Count; $i++) {
-            $data += @{ id = $Ids[$i]; name = "session_policy_$($i+1)" }
-        }
-        $script:ResourceData['session_policies'] = @{
-            timestamp        = (Get-Date).ToString('o')
-            source           = 'manual_query'
-            session_policies = $data
-        }
-        $success = $true
-    }
-    else {
-        $limitConfig = Get-LimitConfig
-        $config = Format-DataSourceConfig -DataSourceType 'session_policies_all' -Parameters @{ limit_config = $limitConfig }
-        
-        $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'session_policies'
-    }
+    $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'session_policies'
     
     if ($success -and $script:QueryIndividualDetails -and $script:DetailsForSessionPolicies) {
         # Enhance with individual queries to get full rule/condition detail
-        Update-ResourceDataWithIndividualQueries -DataKey 'session_policies'
+        $null = Update-ResourceDataWithIndividualQueries -DataKey 'session_policies'
     }
     
     return $success
@@ -1686,38 +2012,20 @@ function Get-SecurityGroups {
     .SYNOPSIS
         List security groups and generate JSON data
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableSecurityGroups) {
         return $true
     }
     
     Write-Header "Listing Security Groups"
     
-    $success = $false
+    $limitConfig = Get-LimitConfig
+    $config = Format-DataSourceConfig -DataSourceType 'security_groups_all' -Parameters @{ limit_config = $limitConfig }
     
-    if ($Ids -and $Ids.Count -gt 0) {
-        $data = @()
-        for ($i = 0; $i -lt $Ids.Count; $i++) {
-            $data += @{ id = $Ids[$i]; name = "sg_$($i+1)" }
-        }
-        $script:ResourceData['security_groups'] = @{
-            timestamp = (Get-Date).ToString('o')
-            source = 'manual_query'
-            security_groups = $data
-        }
-        $success = $true
-    }
-    else {
-        $limitConfig = Get-LimitConfig
-        $config = Format-DataSourceConfig -DataSourceType 'security_groups_all' -Parameters @{ limit_config = $limitConfig }
-        
-        $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'security_groups'
-    }
+    $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'security_groups'
     
     if ($success -and $script:QueryIndividualDetails -and $script:DetailsForSecurityGroups) {
         # Enhance with individual queries
-        Update-ResourceDataWithIndividualQueries -DataKey 'security_groups'
+        $null = Update-ResourceDataWithIndividualQueries -DataKey 'security_groups'
     }
     
     return $success
@@ -1728,38 +2036,20 @@ function Get-RoutingDomains {
     .SYNOPSIS
         List routing domains and generate JSON data
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableRoutingDomains) {
         return $true
     }
     
     Write-Header "Listing Routing Domains"
     
-    $success = $false
+    $limitConfig = Get-LimitConfig
+    $config = Format-DataSourceConfig -DataSourceType 'routing_domains_all' -Parameters @{ limit_config = $limitConfig }
     
-    if ($Ids -and $Ids.Count -gt 0) {
-        $data = @()
-        for ($i = 0; $i -lt $Ids.Count; $i++) {
-            $data += @{ id = $Ids[$i]; name = "routing_$($i+1)" }
-        }
-        $script:ResourceData['routing_domains'] = @{
-            timestamp = (Get-Date).ToString('o')
-            source = 'manual_query'
-            routing_domains = $data
-        }
-        $success = $true
-    }
-    else {
-        $limitConfig = Get-LimitConfig
-        $config = Format-DataSourceConfig -DataSourceType 'routing_domains_all' -Parameters @{ limit_config = $limitConfig }
-        
-        $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'routing_domains'
-    }
+    $success = Invoke-TerraformQuery -ConfigContent $config -DataKey 'routing_domains'
     
     if ($success -and $script:QueryIndividualDetails -and $script:DetailsForRoutingDomains) {
         # Enhance with individual queries
-        Update-ResourceDataWithIndividualQueries -DataKey 'routing_domains'
+        $null = Update-ResourceDataWithIndividualQueries -DataKey 'routing_domains'
     }
     
     return $success
@@ -1770,8 +2060,6 @@ function Get-Certificates {
     .SYNOPSIS
         List certificates and generate JSON data
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableCertificates) {
         return $true
     }
@@ -1788,8 +2076,6 @@ function Get-BrowserMode {
     .SYNOPSIS
         Get browser mode configuration
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableBrowserMode) {
         return $true
     }
@@ -1806,8 +2092,6 @@ function Get-HybridConfig {
     .SYNOPSIS
         Get hybrid configuration
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableHybridConfig) {
         return $true
     }
@@ -1824,8 +2108,6 @@ function Get-TerminateMachineAccess {
     .SYNOPSIS
         List terminate machine access resources
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableTerminateAccess) {
         return $true
     }
@@ -1843,8 +2125,6 @@ function Get-TerminateUserAccess {
     .SYNOPSIS
         List terminate user access resources
     #>
-    param([string[]]$Ids = @())
-    
     if (-not $script:EnableTerminateAccess) {
         return $true
     }
@@ -1898,41 +2178,60 @@ function Find-Resources {
     <#
     .SYNOPSIS
         Main resource discovery function
+
+    .DESCRIPTION
+        Every enabled resource type must be read. One failed query fails the
+        whole discovery: generating from partial data would silently drop that
+        type from spa_resources.tf / imports.tf and still report success.
     #>
-    param([string[]]$Ids = @())
-    
     Write-Header "Discovering SPA Resources"
-    
-    $discoveryFunctions = @(
-        { param($ids) Get-Applications -Ids $ids },
-        { param($ids) Get-AccessPolicies -Ids $ids },
-        { param($ids) Get-SessionPolicies -Ids $ids },
-        { param($ids) Get-SecurityGroups -Ids $ids },
-        { param($ids) Get-RoutingDomains -Ids $ids },
-        { param($ids) Get-Certificates -Ids $ids },
-        { param($ids) Get-BrowserMode -Ids $ids },
-        { param($ids) Get-HybridConfig -Ids $ids },
-        { param($ids) Get-TerminateMachineAccess -Ids $ids },
-        { param($ids) Get-TerminateUserAccess -Ids $ids }
-    )
-    
-    $successCount = 0
-    foreach ($func in $discoveryFunctions) {
-        try {
-            if (& $func $Ids) {
-                $successCount++
+
+    $discoverySteps = [ordered]@{
+        'applications'             = { Get-Applications }
+        'access policies'          = { Get-AccessPolicies }
+        'session policies'         = { Get-SessionPolicies }
+        'security groups'          = { Get-SecurityGroups }
+        'routing domains'          = { Get-RoutingDomains }
+        'certificates'             = { Get-Certificates }
+        'browser mode'             = { Get-BrowserMode }
+        'hybrid config'            = { Get-HybridConfig }
+        'terminate machine access' = { Get-TerminateMachineAccess }
+        'terminate user access'    = { Get-TerminateUserAccess }
+    }
+
+    $script:QueriesAttempted = 0
+    if (-not (Initialize-DiscoveryDir)) {
+        return $false
+    }
+    $failed = @()
+    try {
+        foreach ($name in $discoverySteps.Keys) {
+            try {
+                $result = & $discoverySteps[$name]
             }
-            else {
-                Write-WarningMessage "Failed to discover resources"
+            catch {
+                Write-WarningMessage "Error discovering ${name}: $_"
+                $result = $false
             }
-        }
-        catch {
-            Write-WarningMessage "Error in discovery: $_"
+            if (-not (Test-IsTrue $result)) {
+                $failed += $name
+            }
         }
     }
-    
-    Write-Status "Completed $successCount/$($discoveryFunctions.Count) discovery operations"
-    return $successCount -gt 0
+    finally {
+        Remove-DiscoveryDir
+    }
+
+    if ($failed.Count -gt 0) {
+        Write-ErrorMessage "Discovery failed for: $($failed -join ', ') (see warnings above)"
+        return $false
+    }
+    if ($script:QueriesAttempted -eq 0) {
+        Write-ErrorMessage "No discovery query ran: no resource type is enabled (check -Enable)"
+        return $false
+    }
+    Write-Status "Completed all $($script:QueriesAttempted) discovery queries"
+    return $true
 }
 
 # =============================================================================
@@ -4208,7 +4507,7 @@ function New-TerraformResources {
     # Pass 2 emits local.* references, so the locals block has to precede them.
     $resources += New-SharedValuesLocalsBlock -Catalog $script:SharedCatalog
 
-    $importCommands = @()
+    $importEntries = @()
     
     # Build mapping of application IDs to terraform resource names
     $appIdToResourceName = @{}
@@ -4247,7 +4546,7 @@ function New-TerraformResources {
             # Add import command
             $domainId = Get-PropValue $domain 'fqdn' (Get-PropValue $domain 'id' '')
             if ($domainId) {
-                $importCommands += "terraform import citrixspa_routing_domain.$safeName `"$domainId`""
+                $importEntries += [pscustomobject]@{ Address = 'citrixspa_routing_domain.' + $safeName; Id = $domainId }
             }
             
             $script:ResourceCounts['routing_domains']++
@@ -4268,7 +4567,7 @@ function New-TerraformResources {
             # Add import command
             $appId = Get-PropValue $app 'id' (Get-PropValue $app 'name' '')
             if ($appId) {
-                $importCommands += "terraform import citrixspa_application.$safeName `"$appId`""
+                $importEntries += [pscustomobject]@{ Address = 'citrixspa_application.' + $safeName; Id = $appId }
                 $appIdToResourceName[$appId] = $safeName
             }
             
@@ -4290,7 +4589,7 @@ function New-TerraformResources {
             # Add import command
             $policyId = Get-PropValue $policy 'id' (Get-PropValue $policy 'name' '')
             if ($policyId) {
-                $importCommands += "terraform import citrixspa_access_policy.$safeName `"$policyId`""
+                $importEntries += [pscustomobject]@{ Address = 'citrixspa_access_policy.' + $safeName; Id = $policyId }
             }
             
             $script:ResourceCounts['access_policies']++
@@ -4311,7 +4610,7 @@ function New-TerraformResources {
             # Add import command
             $policyId = Get-PropValue $policy 'id' (Get-PropValue $policy 'name' '')
             if ($policyId) {
-                $importCommands += "terraform import citrixspa_session_policy.$safeName `"$policyId`""
+                $importEntries += [pscustomobject]@{ Address = 'citrixspa_session_policy.' + $safeName; Id = $policyId }
             }
             
             $script:ResourceCounts['session_policies']++
@@ -4332,7 +4631,7 @@ function New-TerraformResources {
             # Add import command
             $groupId = Get-PropValue $group 'id' (Get-PropValue $group 'name' '')
             if ($groupId) {
-                $importCommands += "terraform import citrixspa_security_group.$safeName `"$groupId`""
+                $importEntries += [pscustomobject]@{ Address = 'citrixspa_security_group.' + $safeName; Id = $groupId }
             }
             
             $script:ResourceCounts['security_groups']++
@@ -4353,7 +4652,7 @@ function New-TerraformResources {
             # Add import command
             $certId = Get-PropValue $cert 'certificate_id' ''
             if ($certId) {
-                $importCommands += "terraform import citrixspa_certificate.$safeName `"$certId`""
+                $importEntries += [pscustomobject]@{ Address = 'citrixspa_certificate.' + $safeName; Id = $certId }
             }
             
             $script:ResourceCounts['certificates']++
@@ -4372,14 +4671,15 @@ function New-TerraformResources {
         $resources += ""
         
         # Add import command
-        $importCommands += "terraform import citrixspa_browser_mode.$safeName `"browser_mode`""
+        $importEntries += [pscustomobject]@{ Address = 'citrixspa_browser_mode.' + $safeName; Id = 'browser_mode' }
         
         $script:ResourceCounts['browser_modes']++
     }
     
-    # Generate hybrid config data source
+    # Generate hybrid config data source; only a queried result has keys, the
+    # "never queried" placeholder is an empty hashtable and is not emitted
     $hybridConfigData = Get-ResourceData 'hybrid_config'
-    if ($hybridConfigData) {
+    if ($hybridConfigData -is [hashtable] -and $hybridConfigData.Count -gt 0) {
         $resources += "# Hybrid Configuration (Data Source)"
         $result = New-HybridConfigDataSource -HybridConfigData $hybridConfigData
         $safeName = $result[0]
@@ -4425,7 +4725,7 @@ function New-TerraformResources {
                 $resources += ""
                 
                 if ($machineId) {
-                    $importCommands += "terraform import citrixspa_terminate_machine_access.$safeName `"$machineId`""
+                    $importEntries += [pscustomobject]@{ Address = 'citrixspa_terminate_machine_access.' + $safeName; Id = $machineId }
                 }
                 
                 $script:ResourceCounts['terminate_machine_access']++
@@ -4464,7 +4764,7 @@ function New-TerraformResources {
                 $resources += ""
                 
                 if ($userId) {
-                    $importCommands += "terraform import citrixspa_terminate_user_access.$safeName `"$userId`""
+                    $importEntries += [pscustomobject]@{ Address = 'citrixspa_terminate_user_access.' + $safeName; Id = $userId }
                 }
                 
                 $script:ResourceCounts['terminate_user_access']++
@@ -4475,7 +4775,7 @@ function New-TerraformResources {
     
     # Write spa_resources.tf
     try {
-        $spaResourcesPath = Join-Path $script:WorkDir 'spa_resources.tf'
+        $spaResourcesPath = Get-GeneratedFilePath 'spa_resources.tf'
         Set-Content -Path $spaResourcesPath -Value ($resources -join "`n") -Encoding UTF8
         Write-SuccessMessage "Generated spa_resources.tf"
     }
@@ -4490,15 +4790,15 @@ function New-TerraformResources {
         return $false
     }
 
-    # Generate Terraform import blocks
-    if ($importCommands.Count -gt 0) {
-        New-TerraformImportBlocks -ImportCommands $importCommands
+    # Generate Terraform import blocks. Capture the result: left uncaptured it
+    # joins this function's output, and @($false, $true) reads as success.
+    $importsWritten = if ($importEntries.Count -gt 0) {
+        New-TerraformImportBlocks -ImportEntries $importEntries
     }
     else {
         New-MinimalImportBlocks
     }
-    
-    return $true
+    return (Test-IsTrue $importsWritten)
 }
 
 function New-TerraformImportBlocks {
@@ -4506,17 +4806,20 @@ function New-TerraformImportBlocks {
     .SYNOPSIS
         Generate Terraform import blocks instead of Python import script
     #>
-    param([string[]]$ImportCommands)
+    param([object[]]$ImportEntries)
     
     try {
         # Generate the import blocks
-        $importBlocks = Format-ImportBlocks -ImportCommands $ImportCommands
+        $importBlocks = Format-ImportBlocks -ImportEntries $ImportEntries
         
         $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         $importContent = $script:IMPORT_BLOCKS_HEADER -f $timestamp, $importBlocks
         
-        $importPath = Join-Path $script:WorkDir 'imports.tf'
+        $importPath = Get-GeneratedFilePath 'imports.tf'
         Set-Content -Path $importPath -Value $importContent -Encoding UTF8
+        if (-not (Confirm-GeneratedHclParses -Path $importPath)) {
+            return $false
+        }
         
         Write-SuccessMessage "Generated imports.tf (Terraform import blocks)"
         return $true
@@ -4530,22 +4833,13 @@ function New-TerraformImportBlocks {
 function Format-ImportBlocks {
     <#
     .SYNOPSIS
-        Format import commands as Terraform import blocks
+        Format import entries as Terraform import blocks, escaping each id once
     #>
-    param([string[]]$ImportCommands)
+    param([object[]]$ImportEntries)
     
     $importBlocks = @()
-    foreach ($cmd in $ImportCommands) {
-        # Parse "terraform import resource_type.resource_name 'resource_id'"
-        $parts = $cmd -split ' ', 4
-        if ($parts.Count -ge 4) {
-            $resourceAddress = $parts[2]  # e.g., "citrixspa_application.app_name"
-            $resourceId = $parts[3].Trim('"''')
-            
-            # Generate import block
-            $importBlock = $script:IMPORT_BLOCK -f $resourceAddress, $resourceId
-            $importBlocks += $importBlock
-        }
+    foreach ($entry in $ImportEntries) {
+        $importBlocks += $script:IMPORT_BLOCK -f $entry.Address, (ConvertTo-EscapedTerraformString $entry.Id)
     }
     
     return ($importBlocks -join "`n`n")
@@ -4573,7 +4867,7 @@ function New-MinimalImportBlocks {
         $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         $importContent = $script:MINIMAL_IMPORT_BLOCKS_HEADER -f $timestamp, $dataSources
         
-        $importPath = Join-Path $script:WorkDir 'imports.tf'
+        $importPath = Get-GeneratedFilePath 'imports.tf'
         Set-Content -Path $importPath -Value $importContent -Encoding UTF8
         
         Write-SuccessMessage "Generated imports.tf (data sources info)"
@@ -4624,10 +4918,27 @@ function Get-SummaryReport {
 function Remove-TempFiles {
     <#
     .SYNOPSIS
-        Clean up temporary files and generated configurations
+        Clean up temporary files and generated configurations ($false if it could not run safely)
+
+    .DESCRIPTION
+        Holds the WorkDir lock throughout, so it never deletes files under a
+        running -List. A half-published -List is rolled back first: for a named
+        workspace its previous state exists only in the .spa-output-* directory.
     #>
     
     Write-Header "Cleaning Up Temporary Files and Generated Configurations"
+    if (-not (Enter-WorkDirLock)) { return $false }
+    try { return (Remove-TempFilesLocked) }
+    finally { Exit-WorkDirLock }
+}
+
+function Remove-TempFilesLocked {
+    # A rollback that did not finish keeps its journal and copies; cleaning
+    # now would delete what it has restored so far, so stop and leave it all
+    if (-not (Test-IsTrue (Restore-InterruptedPublish))) {
+        Write-ErrorMessage "-Clean stopped: an interrupted -List could not be fully restored; nothing was deleted"
+        return $false
+    }
     
     # Temporary file patterns to remove
     $tempPatterns = @(
@@ -4681,6 +4992,10 @@ function Remove-TempFiles {
         }
     }
     
+    # Scratch directories of a killed -List (only marked ones: a publish that
+    # could not be restored keeps its previous* copies)
+    Remove-StaleToolDirs
+
     # Remove .terraform directory
     $terraformDir = Join-Path $script:WorkDir '.terraform'
     if (Test-Path $terraformDir) {
@@ -4700,6 +5015,7 @@ function Remove-TempFiles {
     else {
         Write-Status "No files to clean up"
     }
+    return $true
 }
 
 # =============================================================================
@@ -4725,7 +5041,30 @@ function Invoke-Tests {
         @{ Name = 'Shared value catalogue (-ExtractLocals)'; Test = { Test-SharedValueCatalog } },
         @{ Name = 'User/group reference extraction (-ExtractLocals)'; Test = { Test-UserGroupRefExtraction } },
         @{ Name = 'Generated output matches golden files'; Test = { Test-SharedValuesGoldenFile } },
-        @{ Name = 'Invalid generated HCL fails the run'; Test = { Test-GeneratedHclSyntaxGate } }
+        @{ Name = 'Invalid generated HCL fails the run'; Test = { Test-GeneratedHclSyntaxGate } },
+        @{ Name = 'Import ids are HCL-escaped and round-trip'; Test = { Test-ImportBlockEscaping } },
+        @{ Name = 'Single-item data-source ids are HCL-escaped'; Test = { Test-DataSourceConfigEscaping } },
+        @{ Name = 'A rejected imports.tf publishes nothing'; Test = { Test-RejectedImportsTfPublishesNothing } },
+        @{ Name = 'Discovery runs isolated from WorkDir, one query per enabled type'; Test = { Test-DiscoveryRunsIsolated } },
+        @{ Name = 'Each query stores its own output'; Test = { Test-QueryReadsItsOwnOutput } },
+        @{ Name = 'Enhanced mode uses single-item queries'; Test = { Test-EnhancedModeUsesItemQueries } },
+        @{ Name = '-List drops tfplan and the active workspace state only'; Test = { Test-ListReplacesStalePlanAndState } },
+        @{ Name = 'Failed, partial or empty discovery fails and writes nothing'; Test = { Test-FailedDiscoveryWritesNothing } },
+        @{ Name = 'Failed generation publishes nothing'; Test = { Test-FailedGenerationWritesNothing } },
+        @{ Name = 'Undeletable old state fails -List'; Test = { Test-UndeletableStateFailsList } },
+        @{ Name = 'Publishing is all or nothing'; Test = { Test-PublishIsAllOrNothing } },
+        @{ Name = 'An interrupted publish is kept and rolled back'; Test = { Test-InterruptedPublishIsRestored } },
+        @{ Name = 'A concurrent -List is refused'; Test = { Test-ConcurrentListRefused } },
+        @{ Name = 'A committed publish is never replayed'; Test = { Test-CommittedPublishIsNotReplayed } },
+        @{ Name = 'A rollback with a missing copy fails'; Test = { Test-RestoreWithMissingCopyFails } },
+        @{ Name = '-Clean restores an interrupted publish'; Test = { Test-CleanRestoresInterruptedPublish } },
+        @{ Name = '-Clean is refused during a run'; Test = { Test-CleanRefusedWhileLocked } },
+        @{ Name = 'A failed rollback can be run again'; Test = { Test-RollbackCanBeRetried } },
+        @{ Name = '-Clean deletes nothing after a failed rollback'; Test = { Test-CleanStopsOnFailedRollback } },
+        @{ Name = '-Plan / -Apply are refused during a run'; Test = { Test-PlanRefusedWhileLocked } },
+        @{ Name = 'No enabled type fails before setup'; Test = { Test-NoTypeEnabledSkipsSetup } },
+        @{ Name = 'Discovery honours WorkDir var-file order and CLI paths'; Test = { Test-DiscoveryHonoursWorkDirSettings } },
+        @{ Name = 'Hybrid config emitted only for a queried result'; Test = { Test-HybridConfigGated } }
     )
     
     $passed = 0
@@ -5010,6 +5349,186 @@ function Test-GeneratedHclSyntaxGate {
     }
 }
 
+function Test-HclStringLiteralRoundTrip {
+    <#
+    .SYNOPSIS
+        Round-trip escaped HCL string bodies through terraform console
+    #>
+    param([string[]]$Literals, [string[]]$Originals)
+
+    if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
+        if ($env:SPA_REQUIRE_TERRAFORM -eq '1') {
+            Write-ErrorMessage "terraform not on PATH but SPA_REQUIRE_TERRAFORM=1; the HCL literal round-trip cannot run"
+            return $false
+        }
+        Write-WarningMessage "terraform not on PATH; skipping the HCL literal round-trip"
+        return $true
+    }
+
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "spa-literal-test-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    $ok = $true
+    try {
+        Push-Location $tempDir
+        try {
+            for ($i = 0; $i -lt $Literals.Count; $i++) {
+                Set-Content -LiteralPath 'main.tf' -Value "locals {`n  v = `"$($Literals[$i])`"`n}" -Encoding UTF8
+                $result = 'local.v' | & terraform console 2>&1
+                if ($LASTEXITCODE -ne 0) {
+                    Write-ErrorMessage "terraform rejected the literal for [$($Originals[$i])]: $($Literals[$i])"
+                    $ok = $false
+                    continue
+                }
+                $expected = '"' + ($Originals[$i] -replace '\\', '\\' -replace '"', '\"') + '"'
+                $actual = ($result | Select-Object -Last 1).ToString().Trim()
+                if ($actual -cne $expected) {
+                    Write-ErrorMessage "Literal is not round-trip safe.`n    expected $expected`n    actual   $actual"
+                    $ok = $false
+                }
+            }
+        }
+        finally {
+            Pop-Location
+        }
+        return $ok
+    }
+    catch {
+        Write-ErrorMessage "Test-HclStringLiteralRoundTrip: $_"
+        return $false
+    }
+    finally {
+        Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-ImportBlockEscaping {
+    <#
+    .SYNOPSIS
+        Tenant ids written to imports.tf must be HCL-escaped and survive intact
+    #>
+    $rdFqdn = 'rd-${upper("x")}.example.com'
+    $userIds = @(
+        'id-%{if true}x%{endif}', 'id-mid"quote', 'id-trailing"', "id-trailing'",
+        "'id-leading", 'id-back\slash', 'id-$${pre}', 'id-benign-1'
+    )
+    $users = @()
+    for ($i = 0; $i -lt $userIds.Count; $i++) {
+        $users += @{ id = $userIds[$i]; email = "u$($i)@example.com" }
+    }
+    $dataset = Get-SharedValuesTestDataset
+    $certs = @(@{ certificate_id = 'cert-0001'; certificate_name = 'Golden Cert'; certificate_data = 'x' })
+    $domains = @($dataset['routing_domains']['routing_domains']) +
+    @(@{ fqdn = $rdFqdn; name = 'hostile_rd'; type = 'TYPE_DOMAIN'; location_ids = @() })
+
+    try {
+        $content = Invoke-SharedValuesGeneration -OutputFile 'imports.tf' -ExtraData @{
+            routing_domains       = @{ routing_domains = $domains }
+            terminate_user_access = @{ users = $users }
+            certificates          = @{ certificates = $certs }
+        }
+    }
+    catch {
+        Write-ErrorMessage "Test-ImportBlockEscaping: $_"
+        return $false
+    }
+
+    $ok = $true
+    foreach ($m in [regex]::Matches($content, '(?<!\$)\$\{|(?<!%)%\{')) {
+        $line = ($content.Substring(0, $m.Index) -split "`n")[-1]
+        Write-ErrorMessage "Unescaped template sigil in imports.tf: $($line.Trim())"
+        $ok = $false
+    }
+
+    $benign = "import {`n  to = citrixspa_terminate_user_access.tua_u7_example_com`n  id = `"id-benign-1`"`n}"
+    if (-not $content.Replace("`r`n", "`n").Contains($benign)) {
+        Write-ErrorMessage "Benign import block is not byte-identical to the expected form"
+        $ok = $false
+    }
+
+    $literals = @{}
+    foreach ($m in [regex]::Matches($content, '(?m)^  to = (\S+)\r?\n  id = "(.*)"\r?$')) {
+        $literals[$m.Groups[1].Value] = $m.Groups[2].Value
+    }
+    $siteIds = [ordered]@{
+        citrixspa_application             = @($dataset['applications']['applications'] | ForEach-Object { $_.id })
+        citrixspa_access_policy           = @($dataset['access_policies']['access_policies'] | ForEach-Object { $_.id })
+        citrixspa_session_policy          = @($dataset['session_policies']['session_policies'] | ForEach-Object { $_.id })
+        citrixspa_security_group          = @($dataset['security_groups']['security_groups'] | ForEach-Object { $_.id })
+        citrixspa_certificate             = @('cert-0001')
+        citrixspa_browser_mode            = @('browser_mode')
+        citrixspa_terminate_machine_access = @($dataset['terminate_machine_access']['machines'] | ForEach-Object { $_.id })
+    }
+    foreach ($type in $siteIds.Keys) {
+        $actualIds = @($literals.Keys | Where-Object { $_.StartsWith("$type.") } | ForEach-Object { $literals[$_] } | Sort-Object)
+        $expectedIds = @($siteIds[$type] | Sort-Object)
+        if ($actualIds.Count -ne $expectedIds.Count -or (Compare-Object $actualIds $expectedIds -CaseSensitive)) {
+            Write-ErrorMessage "imports.tf ids for $type differ.`n    expected $($expectedIds -join ', ')`n    actual   $($actualIds -join ', ')"
+            $ok = $false
+        }
+    }
+    $addresses = @('citrixspa_routing_domain.hostile_rd')
+    $originals = @($rdFqdn)
+    for ($i = 0; $i -lt $userIds.Count; $i++) {
+        $addresses += "citrixspa_terminate_user_access.tua_u$($i)_example_com"
+        $originals += $userIds[$i]
+    }
+    $found = @()
+    $foundOriginals = @()
+    for ($i = 0; $i -lt $addresses.Count; $i++) {
+        if (-not $literals.ContainsKey($addresses[$i])) {
+            Write-ErrorMessage "imports.tf has no complete import block for $($addresses[$i])"
+            $ok = $false
+            continue
+        }
+        $found += $literals[$addresses[$i]]
+        $foundOriginals += $originals[$i]
+    }
+    return (Test-HclStringLiteralRoundTrip -Literals $found -Originals $foundOriginals) -and $ok
+}
+
+function Test-DataSourceConfigEscaping {
+    <#
+    .SYNOPSIS
+        Single-item lookup ids must be HCL-escaped and survive intact
+    #>
+    $payloads = @(
+        'rd-${upper("x")}.example.com', 'id-%{if true}x%{endif}', 'id-mid"quote', 'id-trailing"',
+        "id-trailing'", "'id-leading", 'id-back\slash', 'id-$${pre}'
+    )
+    $cases = @(
+        @{ Type = 'application'; Key = 'item_id' }, @{ Type = 'access_policy'; Key = 'item_id' },
+        @{ Type = 'security_group'; Key = 'item_id' }, @{ Type = 'session_policy'; Key = 'item_id' },
+        @{ Type = 'routing_domain'; Key = 'item_fqdn' }
+    )
+    $ok = $true
+    $found = @()
+    $foundOriginals = @()
+    foreach ($case in $cases) {
+        foreach ($payload in $payloads) {
+            $config = Format-DataSourceConfig -DataSourceType $case.Type -Parameters @{ $case.Key = $payload }
+            if ($config -match '(?<!\$)\$\{|(?<!%)%\{') {
+                Write-ErrorMessage "Unescaped template sigil in $($case.Type) lookup config for [$payload]"
+                $ok = $false
+            }
+            $m = [regex]::Match($config, '(?m)^\s*(?:id|fqdn) = "(.*)"\s*$')
+            if (-not $m.Success) {
+                Write-ErrorMessage "No id literal found in $($case.Type) lookup config"
+                $ok = $false
+                continue
+            }
+            $found += $m.Groups[1].Value
+            $foundOriginals += $payload
+        }
+    }
+
+    $benign = Format-DataSourceConfig -DataSourceType 'application' -Parameters @{ item_id = 'id-benign-1' }
+    if ($benign -cne ($script:DATA_SOURCE_APPLICATION -f 'id-benign-1')) {
+        Write-ErrorMessage "Benign lookup config is not byte-identical to the template"
+        $ok = $false
+    }
+    return (Test-HclStringLiteralRoundTrip -Literals $found -Originals $foundOriginals) -and $ok
+}
+
 # -----------------------------------------------------------------------------
 # -ExtractLocals tests
 #
@@ -5104,7 +5623,11 @@ function Invoke-SharedValuesGeneration {
         reads the result back and restores the original state — so the test leaves
         no trace on a real run.
     #>
-    param([switch]$WithExtractLocals)
+    param(
+        [switch]$WithExtractLocals,
+        [hashtable]$ExtraData = @{},
+        [string]$OutputFile = 'spa_resources.tf'
+    )
 
     $savedData = $script:ResourceData
     $savedWorkDir = $script:WorkDir
@@ -5113,13 +5636,16 @@ function Invoke-SharedValuesGeneration {
     $savedCatalog = $script:SharedCatalog
     $savedExtract = $script:ExtractLocals
     $savedCounts = $script:ResourceCounts
+    $savedOutputDir = $script:OutputDir
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "spa-locals-test-$([guid]::NewGuid())"
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
     try {
         $script:ResourceData = Get-SharedValuesTestDataset
+        foreach ($key in $ExtraData.Keys) { $script:ResourceData[$key] = $ExtraData[$key] }
         $script:WorkDir = $tempDir
+        $script:OutputDir = $null
         $script:UsedNames = @{}
         $script:UsedLocalNames = @{}
         $script:SharedCatalog = $null
@@ -5135,7 +5661,7 @@ function Invoke-SharedValuesGeneration {
         if (-not (New-TerraformResources)) {
             throw 'New-TerraformResources failed (see errors above); generated fixture output is not usable'
         }
-        return Get-Content -Path (Join-Path $tempDir 'spa_resources.tf') -Raw
+        return Get-Content -Path (Join-Path $tempDir $OutputFile) -Raw
     }
     finally {
         $script:ResourceData = $savedData
@@ -5145,6 +5671,7 @@ function Invoke-SharedValuesGeneration {
         $script:SharedCatalog = $savedCatalog
         $script:ExtractLocals = $savedExtract
         $script:ResourceCounts = $savedCounts
+        $script:OutputDir = $savedOutputDir
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -5425,6 +5952,900 @@ function Test-UserGroupRefExtraction {
         $script:ResourceData = $savedData
         $script:UsedLocalNames = $savedLocalNames
         $script:SharedCatalog = $savedCatalog
+    }
+}
+
+# Discovery tests: offline, terraform is replaced by a fake
+# ($script:QueryTerraformRunner), so they need no credentials and no tenant.
+
+function Assert-ListTest {
+    <#
+    .SYNOPSIS
+        Report a failed test condition and return its truth value
+    #>
+    param(
+        [bool]$Condition,
+        [string]$Message
+    )
+    if (-not $Condition) {
+        Write-ErrorMessage $Message
+    }
+    return $Condition
+}
+
+function Get-FakeListResponder {
+    <#
+    .SYNOPSIS
+        Fake terraform that answers from the query config it is given
+
+    .DESCRIPTION
+        The data source type and output name are read from the config, as
+        terraform would, so nothing here mirrors the implementation's own
+        mapping. Outputs accumulate across queries (as with a remote backend or
+        a stale scratch state), so a query reading anything but its own output
+        gets another type's data.
+    #>
+    param(
+        [switch]$FailEverything,
+        [string]$FailType,
+        [string]$DropOutputFor,
+        [string]$GarbageOutputFor
+    )
+
+    $outputs = @{}
+    $last = @{ Type = $null }
+    return {
+        param($TfArgs, $Cwd, $Config)
+        if ($TfArgs[0] -eq 'init') { return @{ ExitCode = 0; Output = 'Terraform has been successfully initialized!' } }
+        if ($FailEverything) {
+            return @{ ExitCode = 1; Output = @('Error: No value for required variable', 'on provider.tf: variable "client_secret"') }
+        }
+        if ($TfArgs[0] -eq 'apply') {
+            $type = [regex]::Match($Config, 'data\s+"([^"]+)"').Groups[1].Value
+            $name = [regex]::Match($Config, 'output\s+"([^"]+)"').Groups[1].Value
+            $last.Type = $type
+            if ($type -eq $FailType) { return @{ ExitCode = 1; Output = 'Error: 503 Service Unavailable' } }
+            $id = [regex]::Match($Config, '(?:id|fqdn)\s*=\s*"([^"]+)"').Groups[1].Value
+            $value = switch ($type) {
+                'citrixspa_applications' { @{ applications = @(@{ id = 'app-1'; name = 'A' }) } }
+                'citrixspa_access_policies' { @{ access_policies = @(@{ id = 'ap-1'; name = 'P' }) } }
+                'citrixspa_session_policies' { @{ session_policies = @(@{ id = 'sp-1'; name = 'S' }) } }
+                'citrixspa_security_groups' { @{ security_groups = @(@{ id = 'sg-1'; name = 'G' }) } }
+                'citrixspa_routing_domains' { @{ routing_domains = @(@{ fqdn = 'a.example.com'; name = 'a' }) } }
+                'citrixspa_application' { @{ id = $id; name = "detailed $id" } }
+                'citrixspa_access_policy' { @{ id = $id; name = "detailed $id" } }
+                'citrixspa_session_policy' { @{ id = $id; name = "detailed $id" } }
+                default { @{} }
+            }
+            if ($type -ne $DropOutputFor) { $outputs[$name] = @{ value = $value } }
+            return @{ ExitCode = 0; Output = 'Apply complete!' }
+        }
+        if ($TfArgs[0] -eq 'output') {
+            if ($last.Type -eq $GarbageOutputFor) { return @{ ExitCode = 0; Output = 'not json' } }
+            return @{ ExitCode = 0; Output = ($outputs | ConvertTo-Json -Depth 20) }
+        }
+        return @{ ExitCode = 1; Output = "unexpected terraform $($TfArgs -join ' ')" }
+    }.GetNewClosure()
+}
+
+function Invoke-FakeTerraformWorkDir {
+    <#
+    .SYNOPSIS
+        Run a scriptblock with a temp WorkDir, default discovery flags and a recording fake terraform
+
+    .DESCRIPTION
+        WorkDir gets a provider.tf and terraform.tfvars, as after -Setup.
+        $Responder gets (args, cwd, query config) and returns @{ExitCode; Output}.
+        Every call is recorded as @{ Args; Cwd; Config; Files; DataDir; Workspace; CliConfig; PluginCache }.
+        All global state and TF_* variables the code touches are restored.
+    #>
+    param(
+        [scriptblock]$Responder,
+        [scriptblock]$Body
+    )
+
+    $names = @('WorkDir', 'QueryTerraformRunner', 'PlanOutput', 'ResourceData', 'UsedNames', 'UsedLocalNames', 'SharedCatalog', 'ExtractLocals', 'ResourceCounts',
+        'QueryIndividualDetails', 'DiscoveryDir', 'DiscoveryVarFiles', 'OutputDir', 'WorkDirLock', 'QueriesAttempted', 'DebugMode', 'DebugLevel', 'VerboseMode',
+        'DetailsForApps', 'DetailsForPolicies', 'DetailsForRoutingDomains', 'DetailsForSecurityGroups', 'DetailsForSessionPolicies',
+        'EnableApps', 'EnablePolicies', 'EnableSessionPolicies', 'EnableSecurityGroups', 'EnableRoutingDomains', 'EnableHybridConfig', 'EnableTerminateAccess', 'EnableCertificates', 'EnableBrowserMode')
+    $saved = @{}
+    foreach ($name in $names) { $saved[$name] = Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue }
+    $envNames = @('TF_DATA_DIR', 'TF_WORKSPACE', 'TF_LOG_PATH', 'TF_LOG_PROVIDER', 'TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR')
+    $savedEnv = @{}
+    foreach ($name in $envNames) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name) }
+
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "spa-list-test-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    $calls = [System.Collections.Generic.List[hashtable]]::new()
+    try {
+        foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name, $null) }
+        $script:WorkDir = (Resolve-Path -LiteralPath $tempDir).Path
+        Set-Content -LiteralPath (Join-Path $script:WorkDir 'provider.tf') -Value 'provider "citrixspa" {}' -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $script:WorkDir 'terraform.tfvars') -Value 'customer_id = "c"' -Encoding UTF8
+        $script:PlanOutput = Join-Path $script:WorkDir 'tfplan'
+        $script:UsedNames = @{}
+        $script:UsedLocalNames = @{}
+        $script:SharedCatalog = $null
+        $script:ExtractLocals = $false
+        $script:QueryIndividualDetails = $false
+        $script:DiscoveryDir = $null
+        $script:OutputDir = $null
+        # Debug mode would point TF_LOG_PATH into this temp dir (restored below)
+        $script:DebugMode = $false
+        $script:VerboseMode = $false
+        $script:ResourceCounts = @{}
+        foreach ($key in $saved['ResourceCounts'].Keys) { $script:ResourceCounts[$key] = 0 }
+        $script:ResourceData = @{}
+        foreach ($key in @('applications', 'access_policies', 'session_policies', 'security_groups', 'routing_domains', 'certificates', 'browser_mode', 'hybrid_config', 'terminate_machine_access', 'terminate_user_access')) {
+            $script:ResourceData[$key] = @{}
+        }
+        foreach ($name in @('EnableApps', 'EnablePolicies', 'EnableSessionPolicies', 'EnableSecurityGroups', 'EnableRoutingDomains', 'EnableHybridConfig', 'EnableTerminateAccess')) {
+            Set-Variable -Name $name -Scope Script -Value $true
+        }
+        $script:EnableCertificates = $false
+        $script:EnableBrowserMode = $false
+        $script:QueryTerraformRunner = {
+            param([string[]]$TfArgs)
+            $cwd = (Get-Location).Path
+            $queryTf = Join-Path $cwd 'query.tf'
+            $config = if (Test-Path -LiteralPath $queryTf) { Get-Content -LiteralPath $queryTf -Raw } else { $null }
+            $files = @(Get-ChildItem -LiteralPath $cwd -Force | ForEach-Object { $_.Name })
+            $calls.Add(@{ Args = $TfArgs; Cwd = $cwd; Config = $config; Files = $files; DataDir = $env:TF_DATA_DIR; Workspace = $env:TF_WORKSPACE; CliConfig = $env:TF_CLI_CONFIG_FILE; PluginCache = $env:TF_PLUGIN_CACHE_DIR })
+            return & $Responder $TfArgs $cwd $config
+        }.GetNewClosure()
+        return & $Body $script:WorkDir $calls
+    }
+    finally {
+        foreach ($name in $saved.Keys) { Set-Variable -Name $name -Scope Script -Value $saved[$name] }
+        foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name]) }
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Set-ListTestFiles {
+    <#
+    .SYNOPSIS
+        Write sentinel files (relative path => content) into a test WorkDir
+    #>
+    param([string]$WorkDir, [hashtable]$Files)
+    foreach ($file in $Files.Keys) {
+        $path = Join-Path $WorkDir $file
+        New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+        Set-Content -LiteralPath $path -Value $Files[$file] -NoNewline
+    }
+}
+
+function Test-ListTestFiles {
+    <#
+    .SYNOPSIS
+        True when every sentinel file still has its content
+    #>
+    param([string]$WorkDir, [hashtable]$Files, [string]$Context)
+    $ok = $true
+    foreach ($file in $Files.Keys) {
+        $path = Join-Path $WorkDir $file
+        $same = (Test-Path -LiteralPath $path -PathType Leaf) -and ((Get-Content -LiteralPath $path -Raw) -eq $Files[$file])
+        $ok = $ok -and (Assert-ListTest $same "${Context}: $file was deleted or changed")
+    }
+    return $ok
+}
+
+function Test-ListLeavesNoScratch {
+    param([string]$WorkDir, [string]$Context)
+    $left = @(Get-ChildItem -LiteralPath $WorkDir -Force -Directory | Where-Object { $_.Name -like '.spa-*' })
+    return Assert-ListTest ($left.Count -eq 0) "${Context}: scratch directory left behind ($($left.Name -join ', '))"
+}
+
+function Test-DiscoveryRunsIsolated {
+    <#
+    .SYNOPSIS
+        Discovery runs only provider.tf + one query, in a scratch root module
+
+    .DESCRIPTION
+        Nothing in WorkDir may reach a query: not a previous (even invalid)
+        spa_resources.tf / imports.tf, not other user .tf files, not the
+        state, the selected workspace or the backend. Each list query must be
+        exactly one of the expected data sources, and the scratch directory
+        must be gone afterwards.
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $sentinels = @{
+            'spa_resources.tf'  = "resource `"citrixspa_application`" `"x`" {`n  bogus = 1`n}"
+            'imports.tf'        = "import {`n  to = citrixspa_application.gone`n  id = `"missing`"`n}"
+            'main.tf'           = 'user config'
+            'terraform.tfstate' = 'user state'
+        }
+        Set-ListTestFiles -WorkDir $workDir -Files $sentinels
+        New-Item -ItemType Directory -Path (Join-Path $workDir '.terraform/providers') -Force | Out-Null
+        $env:TF_WORKSPACE = 'tenantb'
+
+        $found = Find-Resources 6>$null
+
+        $expected = @('citrixspa_access_policies', 'citrixspa_applications', 'citrixspa_hybrid_config', 'citrixspa_routing_domains', 'citrixspa_security_groups',
+            'citrixspa_session_policies', 'citrixspa_terminate_machine_access', 'citrixspa_terminate_user_access')
+        $applies = @($calls | Where-Object { $_.Args[0] -eq 'apply' })
+        $queried = @($applies | ForEach-Object { [regex]::Matches($_.Config, 'data\s+"([^"]+)"') | ForEach-Object { $_.Groups[1].Value } } | Sort-Object)
+        $ok = (Assert-ListTest $found 'discovery should succeed') -and
+            (Assert-ListTest ($calls.Count -gt 0 -and $calls[0].Args[0] -eq 'init' -and $calls[0].Args -contains "-plugin-dir=$(Join-Path $workDir '.terraform/providers')") 'discovery dir was not initialised from the installed providers') -and
+            (Assert-ListTest (($queried -join ',') -eq ($expected -join ',')) "queried data sources were [$($queried -join ', ')]; expected exactly one query per enabled type")
+        foreach ($call in $calls) {
+            $what = "terraform $($call.Args -join ' ')"
+            $foreign = @($call.Files | Where-Object { $_ -notin @('provider.tf', 'query.tf', '.terraform', '.terraform.lock.hcl', $script:ToolDirMarker) })
+            $ok = $ok -and
+                (Assert-ListTest ($call.Cwd -ne $workDir -and (Split-Path -Parent $call.Cwd) -eq $workDir) "$what ran outside a WorkDir scratch directory ($($call.Cwd))") -and
+                (Assert-ListTest ($foreign.Count -eq 0) "$what saw files from WorkDir: $($foreign -join ', ')") -and
+                (Assert-ListTest ($call.DataDir -eq (Join-Path $call.Cwd '.terraform')) "$what used data dir $($call.DataDir)") -and
+                (Assert-ListTest (-not $call.Workspace) "$what ran with TF_WORKSPACE=$($call.Workspace)")
+            if ($call.Args[0] -eq 'apply') {
+                $ok = $ok -and (Assert-ListTest ($call.Args -contains '-input=false') "$what can prompt (no -input=false)") -and
+                    (Assert-ListTest ($call.Args -contains "-var-file=$(Join-Path $workDir 'terraform.tfvars')") "$what does not read WorkDir's terraform.tfvars")
+            }
+        }
+        return $ok -and
+            (Test-ListTestFiles -WorkDir $workDir -Files $sentinels -Context 'discovery') -and
+            (Assert-ListTest ($env:TF_WORKSPACE -eq 'tenantb') 'TF_WORKSPACE was not restored') -and
+            (Test-ListLeavesNoScratch -WorkDir $workDir -Context 'discovery')
+    }
+}
+
+function Test-QueryReadsItsOwnOutput {
+    <#
+    .SYNOPSIS
+        Each query stores its own output, even when earlier outputs are still present
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $found = Find-Resources 6>$null
+        $d = $script:ResourceData
+        return (Assert-ListTest $found 'discovery should succeed') -and
+            (Assert-ListTest ($script:QueriesAttempted -eq 8) "expected 8 discovery queries, got $($script:QueriesAttempted)") -and
+            (Assert-ListTest ($d['applications']['applications'][0].id -eq 'app-1') 'applications not discovered') -and
+            (Assert-ListTest (-not $d['access_policies'].ContainsKey('applications') -and $d['access_policies']['access_policies'][0].id -eq 'ap-1') 'access policies got another query''s data') -and
+            (Assert-ListTest (-not $d['session_policies'].ContainsKey('applications') -and $d['session_policies']['session_policies'][0].id -eq 'sp-1') 'session policies got another query''s data') -and
+            (Assert-ListTest ($d['security_groups']['security_groups'][0].id -eq 'sg-1') 'security groups not discovered') -and
+            (Assert-ListTest ($d['routing_domains']['routing_domains'][0].fqdn -eq 'a.example.com') 'routing domains not discovered') -and
+            (Assert-ListTest (-not $d['hybrid_config'].ContainsKey('routing_domains')) 'hybrid config got another query''s data')
+    }
+}
+
+function Test-EnhancedModeUsesItemQueries {
+    <#
+    .SYNOPSIS
+        Enhanced mode replaces list items with their single-item query results
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $script:QueryIndividualDetails = $true
+        $script:DetailsForApps = $true
+        $script:DetailsForPolicies = $true
+        $script:DetailsForSessionPolicies = $true
+
+        $found = Find-Resources 6>$null
+
+        $itemQueries = @($calls | Where-Object { $_.Args[0] -eq 'apply' -and $_.Config -match 'data\s+"[^"]+"\s+"item"' })
+        $d = $script:ResourceData
+        return (Assert-ListTest $found 'enhanced discovery should succeed') -and
+            (Assert-ListTest ($itemQueries.Count -eq 3) "expected 3 single-item queries, got $($itemQueries.Count)") -and
+            (Assert-ListTest ($d['applications']['applications'][0].name -eq 'detailed app-1') 'application was not replaced by its item query') -and
+            (Assert-ListTest ($d['access_policies']['access_policies'][0].name -eq 'detailed ap-1') 'access policy was not replaced by its item query') -and
+            (Assert-ListTest ($d['session_policies']['session_policies'][0].name -eq 'detailed sp-1') 'session policy was not replaced by its item query') -and
+            (Test-ListLeavesNoScratch -WorkDir $workDir -Context 'enhanced discovery')
+    }
+}
+
+function Test-ListReplacesStalePlanAndState {
+    <#
+    .SYNOPSIS
+        A successful -List drops the old tfplan and the active workspace's state only
+
+    .DESCRIPTION
+        Covers the default workspace, a selected named workspace (its state
+        goes, default's stays; 'Default' is a named one) and a non-local backend (nothing local goes).
+        Other workspaces, backups and user copies are never touched.
+    #>
+    $cases = @(
+        @{ Name = 'default workspace'; Environment = $null; Backend = $null; Removed = 'terraform.tfstate' }
+        @{ Name = 'tenantb selected'; Environment = 'tenantb'; Backend = $null; Removed = 'terraform.tfstate.d/tenantb/terraform.tfstate' }
+        @{ Name = 'Default selected'; Environment = 'Default'; Backend = $null; Removed = 'terraform.tfstate.d/Default/terraform.tfstate' }
+        @{ Name = 'http backend'; Environment = $null; Backend = '{"version":3,"backend":{"type":"http","config":{}}}'; Removed = $null }
+    )
+    $ok = $true
+    foreach ($case in $cases) {
+        $ok = $ok -and (Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+            param($workDir, $calls)
+            $all = @{
+                'terraform.tfstate'                            = 'default state'
+                'terraform.tfstate.d/tenantb/terraform.tfstate' = 'tenantb state'
+                'terraform.tfstate.d/other/terraform.tfstate'   = 'other state'
+                'terraform.tfstate.d/Default/terraform.tfstate' = 'Default state'
+                'terraform.tfstate.backup'                     = 'backup'
+                'terraform.tfstate.pre-migration'              = 'user copy'
+                'tfplan'                                       = 'old plan'
+            }
+            Set-ListTestFiles -WorkDir $workDir -Files $all
+            if ($case.Environment) { Set-ListTestFiles -WorkDir $workDir -Files @{ '.terraform/environment' = $case.Environment } }
+            if ($case.Backend) { Set-ListTestFiles -WorkDir $workDir -Files @{ '.terraform/terraform.tfstate' = $case.Backend } }
+
+            $listed = Invoke-TerraformList -Setup { $true } 6>$null
+
+            $keep = @{}
+            foreach ($file in $all.Keys) { if ($file -ne 'tfplan' -and $file -ne $case.Removed) { $keep[$file] = $all[$file] } }
+            $r = (Assert-ListTest $listed "$($case.Name): -List should succeed") -and
+                (Assert-ListTest ((Get-Content -LiteralPath (Join-Path $workDir 'spa_resources.tf') -Raw) -match 'citrixspa_application') "$($case.Name): new spa_resources.tf was not generated") -and
+                (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir 'tfplan'))) "$($case.Name): stale tfplan survived")
+            if ($case.Removed) {
+                $r = $r -and (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir $case.Removed))) "$($case.Name): stale $($case.Removed) survived")
+            }
+            return $r -and (Test-ListTestFiles -WorkDir $workDir -Files $keep -Context $case.Name) -and (Test-ListLeavesNoScratch -WorkDir $workDir -Context $case.Name)
+        })
+    }
+    return $ok
+}
+
+function Test-FailedDiscoveryWritesNothing {
+    <#
+    .SYNOPSIS
+        Any failed or missing query fails -List and leaves the output and state alone
+
+    .DESCRIPTION
+        Partial data would drop a whole resource type from the export and still
+        report success. The old tfplan goes in every case: -Apply would apply
+        it without re-planning.
+    #>
+    $cases = @(
+        @{ Name = 'every query failed'; Responder = (Get-FakeListResponder -FailEverything); Disable = $false }
+        @{ Name = 'no query ran'; Responder = (Get-FakeListResponder); Disable = $true }
+        @{ Name = 'applications query failed'; Responder = (Get-FakeListResponder -FailType 'citrixspa_applications'); Disable = $false }
+        @{ Name = 'routing domains output missing'; Responder = (Get-FakeListResponder -DropOutputFor 'citrixspa_routing_domains'); Disable = $false }
+        @{ Name = 'session policies output unparsable'; Responder = (Get-FakeListResponder -GarbageOutputFor 'citrixspa_session_policies'); Disable = $false }
+    )
+    $ok = $true
+    foreach ($case in $cases) {
+        $ok = $ok -and (Invoke-FakeTerraformWorkDir -Responder $case.Responder -Body {
+            param($workDir, $calls)
+            if ($case.Disable) {
+                foreach ($name in @('EnableApps', 'EnablePolicies', 'EnableSessionPolicies', 'EnableSecurityGroups', 'EnableRoutingDomains', 'EnableHybridConfig', 'EnableTerminateAccess')) {
+                    Set-Variable -Name $name -Scope Script -Value $false
+                }
+            }
+            $kept = @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate' = 'old state' }
+            Set-ListTestFiles -WorkDir $workDir -Files ($kept + @{ 'tfplan' = 'old plan' })
+
+            $result = Invoke-TerraformList -Setup { $true } 6>$null
+
+            return (Assert-ListTest (-not $result) "$($case.Name): -List must fail") -and
+                (Test-ListTestFiles -WorkDir $workDir -Files $kept -Context $case.Name) -and
+                (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir 'tfplan'))) "$($case.Name): stale tfplan survived") -and
+                (Test-ListLeavesNoScratch -WorkDir $workDir -Context $case.Name)
+        })
+    }
+    return $ok
+}
+
+function Test-FailedGenerationWritesNothing {
+    <#
+    .SYNOPSIS
+        A failed generation step publishes nothing and keeps the state
+
+    .DESCRIPTION
+        Covers the HCL syntax gate rejecting spa_resources.tf, an imports.tf
+        writer that leaks $true next to its $false, and New-TerraformResources
+        itself leaking $true next to $false: success must be exactly $true at
+        both levels (Test-IsTrue).
+    #>
+    $original = (Get-Item -LiteralPath 'function:New-TerraformResources').ScriptBlock
+    $cases = @(
+        @{ Name = 'HCL syntax gate rejected spa_resources.tf'; Override = 'Confirm-GeneratedHclParses'; With = { return $false } }
+        @{ Name = 'imports writer leaked $true with $false'; Override = 'New-MinimalImportBlocks'; With = { $true; return $false } }
+        @{ Name = 'generation leaked $false with $true'; Override = 'New-TerraformResources'; With = { $r = & $original; $false; $r }.GetNewClosure() }
+    )
+    $ok = $true
+    foreach ($case in $cases) {
+        $real = (Get-Item -LiteralPath "function:$($case.Override)").ScriptBlock
+        try {
+            Set-Item -LiteralPath "function:script:$($case.Override)" -Value $case.With
+            $ok = $ok -and (Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+            param($workDir, $calls)
+            # Nothing discovered emits no import blocks, so New-MinimalImportBlocks runs
+            foreach ($key in @($script:ResourceData.Keys)) { $script:ResourceData[$key] = @{} }
+            $kept = @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate' = 'old state' }
+            Set-ListTestFiles -WorkDir $workDir -Files $kept
+            $script:EnableApps = $false; $script:EnablePolicies = $false; $script:EnableSessionPolicies = $false
+            $script:EnableSecurityGroups = $false; $script:EnableRoutingDomains = $false; $script:EnableHybridConfig = $false
+
+            $result = Invoke-TerraformList -Setup { $true } 6>$null 2>$null
+
+            $tfFiles = @(Get-ChildItem -LiteralPath $workDir -Filter '*.tf' | ForEach-Object { $_.Name } | Sort-Object)
+            return (Assert-ListTest (-not $result) "$($case.Name): -List must fail") -and
+                (Test-ListTestFiles -WorkDir $workDir -Files $kept -Context $case.Name) -and
+                (Assert-ListTest (($tfFiles -join ',') -eq 'imports.tf,provider.tf,spa_resources.tf') "$($case.Name): unexpected .tf files in WorkDir: $($tfFiles -join ', ')") -and
+                (Test-ListLeavesNoScratch -WorkDir $workDir -Context $case.Name)
+            })
+        }
+        finally {
+            Set-Item -LiteralPath "function:script:$($case.Override)" -Value $real
+        }
+    }
+    return $ok
+}
+
+function Test-RejectedImportsTfPublishesNothing {
+    <#
+    .SYNOPSIS
+        An imports.tf the syntax gate rejects fails -List and publishes nothing
+    #>
+    $real = (Get-Item -LiteralPath 'function:Confirm-GeneratedHclParses').ScriptBlock
+    $script:HclGateLeaves = @()
+    try {
+        Set-Item -LiteralPath 'function:script:Confirm-GeneratedHclParses' -Value {
+            param([string]$Path)
+            $leaf = Split-Path -Leaf $Path
+            $script:HclGateLeaves += $leaf
+            return ($leaf -ne 'imports.tf')
+        }
+        return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+            param($workDir, $calls)
+            $kept = @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate' = 'old state' }
+            Set-ListTestFiles -WorkDir $workDir -Files $kept
+
+            $result = Invoke-TerraformList -Setup { $true } 6>$null 2>$null
+
+            return (Assert-ListTest (-not $result) 'rejected imports.tf: -List must fail') -and
+                (Assert-ListTest ($script:HclGateLeaves -contains 'imports.tf') 'the syntax gate never ran on imports.tf') -and
+                (Test-ListTestFiles -WorkDir $workDir -Files $kept -Context 'rejected imports.tf') -and
+                (Test-ListLeavesNoScratch -WorkDir $workDir -Context 'rejected imports.tf')
+        }
+    }
+    finally {
+        Set-Item -LiteralPath 'function:script:Confirm-GeneratedHclParses' -Value $real
+        Remove-Variable -Name HclGateLeaves -Scope Script -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-UndeletableStateFailsList {
+    <#
+    .SYNOPSIS
+        If the old state cannot be deleted, -List fails and publishes nothing
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $kept = @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate.d/locked/terraform.tfstate' = 'old state' }
+        Set-ListTestFiles -WorkDir $workDir -Files ($kept + @{ '.terraform/environment' = 'locked' })
+        $lockedDir = Join-Path $workDir 'terraform.tfstate.d/locked'
+        $statePath = Join-Path $lockedDir 'terraform.tfstate'
+        $handle = $null
+        try {
+            # Windows refuses to delete an open file; elsewhere a read-only directory does
+            if ($IsWindows) {
+                # Read sharing keeps it readable for the file check but not movable or deletable
+                $handle = [System.IO.File]::Open($statePath, 'Open', 'Read', 'Read')
+            }
+            else {
+                & chmod 555 $lockedDir
+                try { Remove-Item -LiteralPath $statePath -Force -ErrorAction Stop } catch { }
+                if (-not (Test-Path -LiteralPath $statePath)) {
+                    Write-Status "cannot make a file undeletable here (running as root?); skipping"
+                    return $true
+                }
+            }
+
+            $result = Invoke-TerraformList -Setup { $true } 6>$null
+
+            return (Assert-ListTest (-not $result) '-List must fail when the old state cannot be deleted') -and
+                (Test-ListTestFiles -WorkDir $workDir -Files $kept -Context 'undeletable state') -and
+                (Test-ListLeavesNoScratch -WorkDir $workDir -Context 'undeletable state')
+        }
+        finally {
+            if ($handle) { $handle.Dispose() }
+            if (-not $IsWindows) { & chmod 755 $lockedDir }
+        }
+    }
+}
+
+function Test-PublishIsAllOrNothing {
+    <#
+    .SYNOPSIS
+        If imports.tf cannot be replaced, the old files and the old state all come back
+
+    .DESCRIPTION
+        imports.tf is a directory, so publishing fails after the state and
+        spa_resources.tf were already moved. Covers a re-run (old files exist)
+        and a first run (no old files: the new spa_resources.tf must not stay).
+    #>
+    $cases = @(
+        @{ Name = 're-run'; Files = @{ 'spa_resources.tf' = 'old resources'; 'terraform.tfstate' = 'old state' } }
+        @{ Name = 'first run'; Files = @{ 'terraform.tfstate' = 'old state' } }
+    )
+    $ok = $true
+    foreach ($case in $cases) {
+        $ok = $ok -and (Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+            param($workDir, $calls)
+            Set-ListTestFiles -WorkDir $workDir -Files $case.Files
+            New-Item -ItemType Directory -Path (Join-Path $workDir 'imports.tf/keep') -Force | Out-Null
+
+            $listed = Invoke-TerraformList -Setup { $true } 6>$null
+
+            $r = (Assert-ListTest (-not $listed) "$($case.Name): -List must fail when imports.tf cannot be replaced") -and
+                (Test-ListTestFiles -WorkDir $workDir -Files $case.Files -Context $case.Name) -and
+                (Assert-ListTest (Test-Path -LiteralPath (Join-Path $workDir 'imports.tf/keep')) "$($case.Name): the imports.tf directory was changed") -and
+                (Test-ListLeavesNoScratch -WorkDir $workDir -Context $case.Name)
+            if (-not $case.Files.ContainsKey('spa_resources.tf')) {
+                $r = $r -and (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir 'spa_resources.tf'))) "$($case.Name): a new spa_resources.tf was left without its imports")
+            }
+            return $r
+        })
+    }
+    return $ok
+}
+
+function Test-InterruptedPublishIsRestored {
+    <#
+    .SYNOPSIS
+        A publish killed half-way is kept by the sweep, blocks -Plan / -Apply and is rolled back by the next -List
+
+    .DESCRIPTION
+        The kill is simulated with the real Publish-GeneratedFiles: imports.tf
+        is a directory, so the run stops after the state and spa_resources.tf
+        were replaced, and the rollback is suppressed as if the process died.
+        Covers a re-run (originals come back) and a first run (the new
+        spa_resources.tf goes).
+    #>
+    $cases = @(
+        @{ Name = 're-run'; Files = @{ 'spa_resources.tf' = 'old resources'; 'terraform.tfstate' = 'old state' } }
+        @{ Name = 'first run'; Files = @{} }
+    )
+    $real = (Get-Item -LiteralPath 'function:Restore-PublishJournal').ScriptBlock
+    $ok = $true
+    foreach ($case in $cases) {
+        $ok = $ok -and (Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder -FailEverything) -Body {
+            param($workDir, $calls)
+            Set-ListTestFiles -WorkDir $workDir -Files $case.Files
+            New-Item -ItemType Directory -Path (Join-Path $workDir 'imports.tf/keep') -Force | Out-Null
+            $staging = New-ToolScratchDir -Kind 'output'
+            Set-ListTestFiles -WorkDir $staging -Files @{ 'spa_resources.tf' = 'new resources'; 'imports.tf' = 'new imports' }
+            try {
+                Set-Item -LiteralPath 'function:script:Restore-PublishJournal' -Value { return $false }
+                $null = Publish-GeneratedFiles -From $staging 6>$null 2>$null
+            }
+            finally {
+                Set-Item -LiteralPath 'function:script:Restore-PublishJournal' -Value $real
+            }
+            $r = (Assert-ListTest ((Get-Content -LiteralPath (Join-Path $workDir 'spa_resources.tf') -Raw) -eq 'new resources') "$($case.Name): setup did not leave a half-published WorkDir")
+            Remove-StaleToolDirs
+            $r = $r -and (Assert-ListTest (Test-Path -LiteralPath $staging) "$($case.Name): the sweep deleted the recovery copies") -and
+                (Assert-ListTest (-not (Test-NoInterruptedPublish 6>$null)) "$($case.Name): -Plan / -Apply would run on a half-published WorkDir")
+
+            $listed = Invoke-TerraformList -Setup { $true } 6>$null 2>$null
+
+            $r = $r -and (Assert-ListTest (-not $listed) "$($case.Name): -List with failing discovery must fail") -and
+                (Test-ListTestFiles -WorkDir $workDir -Files $case.Files -Context $case.Name) -and
+                (Assert-ListTest (Test-Path -LiteralPath (Join-Path $workDir 'imports.tf/keep')) "$($case.Name): the imports.tf directory was changed") -and
+                (Assert-ListTest (Test-NoInterruptedPublish) "$($case.Name): the interrupted publish was not cleared") -and
+                (Test-ListLeavesNoScratch -WorkDir $workDir -Context $case.Name)
+            if (-not $case.Files.ContainsKey('spa_resources.tf')) {
+                $r = $r -and (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir 'spa_resources.tf'))) "$($case.Name): the half-published spa_resources.tf was kept")
+            }
+            return $r
+        })
+    }
+    return $ok
+}
+
+function Invoke-FrozenPublish {
+    <#
+    .SYNOPSIS
+        Leave WorkDir half-published, as if -List was killed mid-publish
+
+    .DESCRIPTION
+        imports.tf is a directory, so the real Publish-GeneratedFiles stops
+        after the state and spa_resources.tf were moved; the rollback is
+        suppressed. Returns the staging directory.
+    #>
+    param([string]$WorkDir)
+    New-Item -ItemType Directory -Path (Join-Path $WorkDir 'imports.tf/keep') -Force | Out-Null
+    $staging = New-ToolScratchDir -Kind 'output'
+    Set-ListTestFiles -WorkDir $staging -Files @{ 'spa_resources.tf' = 'new resources'; 'imports.tf' = 'new imports' }
+    $real = (Get-Item -LiteralPath 'function:Restore-PublishJournal').ScriptBlock
+    try {
+        Set-Item -LiteralPath 'function:script:Restore-PublishJournal' -Value { return $false }
+        $null = Publish-GeneratedFiles -From $staging 6>$null 2>$null
+    }
+    finally {
+        Set-Item -LiteralPath 'function:script:Restore-PublishJournal' -Value $real
+    }
+    return $staging
+}
+
+function Test-CommittedPublishIsNotReplayed {
+    <#
+    .SYNOPSIS
+        A committed publish drops its journal first, so a cleanup killed half-way cannot roll it back
+
+    .DESCRIPTION
+        NTFS deletes the marker before publish.json; simulate a kill after the
+        marker and one previous* copy went.
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        Set-ListTestFiles -WorkDir $workDir -Files @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate' = 'old state' }
+        $staging = New-ToolScratchDir -Kind 'output'
+        Set-ListTestFiles -WorkDir $staging -Files @{ 'spa_resources.tf' = 'new resources'; 'imports.tf' = 'new imports' }
+
+        $result = Publish-GeneratedFiles -From $staging 6>$null
+
+        $r = (Assert-ListTest ($result.Ok -eq $true) 'publish should succeed') -and
+            (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $staging $script:PublishJournal))) 'the journal outlived the commit')
+        Remove-Item -LiteralPath (Join-Path $staging $script:ToolDirMarker), (Join-Path $staging 'previous-spa_resources.tf') -Force
+        $r = $r -and
+            (Assert-ListTest (Test-IsTrue (Restore-InterruptedPublish 6>$null)) 'recovery should have nothing to do') -and
+            (Assert-ListTest (Test-NoInterruptedPublish 6>$null) 'a committed publish looks interrupted') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files @{ 'spa_resources.tf' = 'new resources'; 'imports.tf' = 'new imports' } -Context 'committed') -and
+            (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir 'terraform.tfstate'))) 'committed: the old state came back')
+        Remove-Item -LiteralPath $staging -Recurse -Force
+        return $r
+    }
+}
+
+function Test-RestoreWithMissingCopyFails {
+    <#
+    .SYNOPSIS
+        A rollback whose previous* copy is gone fails and keeps the journal, instead of reporting success
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        Set-ListTestFiles -WorkDir $workDir -Files @{ 'spa_resources.tf' = 'old resources'; 'terraform.tfstate' = 'old state' }
+        $staging = Invoke-FrozenPublish -WorkDir $workDir
+        Remove-Item -LiteralPath (Join-Path $staging 'previous-spa_resources.tf') -Force
+
+        $restored = Restore-PublishJournal -Dir $staging 6>$null 2>$null
+
+        $r = (Assert-ListTest (-not (Test-IsTrue $restored)) 'the rollback reported success without the previous spa_resources.tf') -and
+            (Assert-ListTest (-not (Test-NoInterruptedPublish 6>$null 2>$null)) 'the unfinished rollback was no longer blocking -Plan / -Apply') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files @{ 'terraform.tfstate' = 'old state' } -Context 'missing copy')
+        Remove-Item -LiteralPath $staging -Recurse -Force
+        return $r
+    }
+}
+
+function Test-CleanRestoresInterruptedPublish {
+    <#
+    .SYNOPSIS
+        -Clean rolls back a half-published -List: a named workspace's state, kept only in the recovery copy, survives
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $state = @{ 'terraform.tfstate.d/tenantb/terraform.tfstate' = 'tenantb state' }
+        Set-ListTestFiles -WorkDir $workDir -Files ($state + @{ '.terraform/environment' = 'tenantb'; 'spa_resources.tf' = 'old resources' })
+        $null = Invoke-FrozenPublish -WorkDir $workDir
+
+        $cleaned = Remove-TempFiles 6>$null 2>$null
+
+        return (Assert-ListTest (Test-IsTrue $cleaned) '-Clean should succeed') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files $state -Context '-Clean') -and
+            (Assert-ListTest (-not (Test-Path -LiteralPath (Join-Path $workDir 'spa_resources.tf'))) '-Clean kept spa_resources.tf') -and
+            (Test-ListLeavesNoScratch -WorkDir $workDir -Context '-Clean')
+    }
+}
+
+function Test-CleanRefusedWhileLocked {
+    <#
+    .SYNOPSIS
+        -Clean while another run holds the WorkDir lock fails and deletes nothing
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $kept = @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate' = 'old state'; '.terraform/environment' = 'default' }
+        Set-ListTestFiles -WorkDir $workDir -Files $kept
+        $other = [System.IO.File]::Open((Join-Path $workDir $script:LockFileName), 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            $cleaned = Remove-TempFiles 6>$null 2>$null
+        }
+        finally {
+            $other.Dispose()
+        }
+        return (Assert-ListTest (-not (Test-IsTrue $cleaned)) '-Clean must fail while another run holds the lock') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files $kept -Context 'locked -Clean')
+    }
+}
+
+function Set-StateRestoreBlocker {
+    <#
+    .SYNOPSIS
+        Put a non-empty directory where the state goes back, so restoring it fails
+    #>
+    param([string]$WorkDir)
+    New-Item -ItemType Directory -Path (Join-Path $WorkDir 'terraform.tfstate/blocker') -Force | Out-Null
+}
+
+function Test-RollbackCanBeRetried {
+    <#
+    .SYNOPSIS
+        A rollback that failed part-way (or was killed) succeeds when run again
+
+    .DESCRIPTION
+        The first run restores spa_resources.tf and fails on the state; the
+        previous* copies must still be there for the second run.
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $old = @{ 'spa_resources.tf' = 'old resources'; 'terraform.tfstate' = 'old state' }
+        Set-ListTestFiles -WorkDir $workDir -Files $old
+        $staging = Invoke-FrozenPublish -WorkDir $workDir
+        Set-StateRestoreBlocker -WorkDir $workDir
+
+        $first = Restore-PublishJournal -Dir $staging 6>$null 2>$null
+        Remove-Item -LiteralPath (Join-Path $workDir 'terraform.tfstate') -Recurse -Force
+        $second = Restore-PublishJournal -Dir $staging 6>$null 2>$null
+
+        $r = (Assert-ListTest (-not (Test-IsTrue $first)) 'the blocked rollback should fail') -and
+            (Assert-ListTest (Test-IsTrue $second) 'running the rollback again should succeed') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files $old -Context 'retried rollback') -and
+            (Assert-ListTest (Test-NoInterruptedPublish 6>$null 2>$null) 'the finished rollback still blocks -Plan / -Apply')
+        Remove-Item -LiteralPath $staging -Recurse -Force
+        return $r
+    }
+}
+
+function Test-CleanStopsOnFailedRollback {
+    <#
+    .SYNOPSIS
+        -Clean deletes nothing when the interrupted -List cannot be fully restored
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        Set-ListTestFiles -WorkDir $workDir -Files @{ 'spa_resources.tf' = 'old resources'; 'terraform.tfstate' = 'old state' }
+        $staging = Invoke-FrozenPublish -WorkDir $workDir
+        Set-StateRestoreBlocker -WorkDir $workDir
+
+        $cleaned = Remove-TempFiles 6>$null 2>$null
+
+        return (Assert-ListTest (-not (Test-IsTrue $cleaned)) '-Clean must fail when the rollback fails') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files @{ 'spa_resources.tf' = 'old resources' } -Context '-Clean after failed rollback') -and
+            (Test-ListTestFiles -WorkDir $staging -Files @{ 'previous.tfstate' = 'old state' } -Context '-Clean after failed rollback') -and
+            (Assert-ListTest (-not (Test-NoInterruptedPublish 6>$null 2>$null)) 'the unfinished rollback must keep blocking -Plan / -Apply')
+    }
+}
+
+function Test-PlanRefusedWhileLocked {
+    <#
+    .SYNOPSIS
+        -Plan / -Apply / -Update / -Validate do not run while another run holds the lock, and run once it is free
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $ran = [ref]$false
+        $other = [System.IO.File]::Open((Join-Path $workDir $script:LockFileName), 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            $blocked = Invoke-WithWorkDirLock { $ran.Value = $true; $true }.GetNewClosure() 6>$null 2>$null
+        }
+        finally {
+            $other.Dispose()
+        }
+        $r = (Assert-ListTest (-not (Test-IsTrue $blocked)) 'must fail while another run holds the lock') -and
+            (Assert-ListTest (-not $ran.Value) 'the operation ran while another run held the lock')
+        $free = Invoke-WithWorkDirLock { $ran.Value = $true; $true }.GetNewClosure() 6>$null 2>$null
+        return $r -and (Assert-ListTest ((Test-IsTrue $free) -and $ran.Value) 'must run once the lock is free') -and
+            (Assert-ListTest ($null -eq $script:WorkDirLock) 'the lock was not released')
+    }
+}
+
+function Test-ConcurrentListRefused {
+    <#
+    .SYNOPSIS
+        A -List while another run holds the WorkDir lock fails and touches nothing
+
+    .DESCRIPTION
+        The other run's scratch directory must survive; once the lock is free,
+        a -List sweeps it as an orphan.
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        $kept = @{ 'spa_resources.tf' = 'old resources'; 'imports.tf' = 'old imports'; 'terraform.tfstate' = 'old state'; 'tfplan' = 'old plan' }
+        Set-ListTestFiles -WorkDir $workDir -Files $kept
+        $busy = Join-Path $workDir '.spa-discovery-0123456789abcdef0123456789abcdef'
+        Set-ListTestFiles -WorkDir $workDir -Files @{ ".spa-discovery-0123456789abcdef0123456789abcdef/$($script:ToolDirMarker)" = 'x' }
+        $other = [System.IO.File]::Open((Join-Path $workDir $script:LockFileName), 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            $blocked = Invoke-TerraformList -Setup { $true } 6>$null 2>$null
+        }
+        finally {
+            $other.Dispose()
+        }
+        $r = (Assert-ListTest (-not $blocked) '-List must fail while another run holds the lock') -and
+            (Assert-ListTest ($calls.Count -eq 0) 'terraform ran while another run held the lock') -and
+            (Test-ListTestFiles -WorkDir $workDir -Files $kept -Context 'concurrent -List') -and
+            (Assert-ListTest (Test-Path -LiteralPath $busy) "the other run's scratch directory was deleted")
+        if (-not $r) { return $false }
+
+        $listed = Invoke-TerraformList -Setup { $true } 6>$null
+        return (Assert-ListTest $listed '-List must succeed once the lock is free') -and
+            (Assert-ListTest (-not (Test-Path -LiteralPath $busy)) 'an orphaned scratch directory was not removed') -and
+            (Assert-ListTest ($null -eq $script:WorkDirLock) 'the lock was not released')
+    }
+}
+
+function Test-NoTypeEnabledSkipsSetup {
+    <#
+    .SYNOPSIS
+        With no resource type enabled, -List fails before terraform init
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        foreach ($name in @('EnableApps', 'EnablePolicies', 'EnableSessionPolicies', 'EnableSecurityGroups', 'EnableRoutingDomains', 'EnableHybridConfig', 'EnableTerminateAccess')) {
+            Set-Variable -Name $name -Scope Script -Value $false
+        }
+        $setupRan = @{ Value = $false }
+        $listed = Invoke-TerraformList -Setup { $setupRan.Value = $true; $true }.GetNewClosure() 6>$null 2>$null
+        return (Assert-ListTest (-not $listed) '-List must fail with no type enabled') -and
+            (Assert-ListTest (-not $setupRan.Value) 'setup (terraform init) ran although no type is enabled') -and
+            (Assert-ListTest ($calls.Count -eq 0) 'terraform ran although no type is enabled')
+    }
+}
+
+function Test-DiscoveryHonoursWorkDirSettings {
+    <#
+    .SYNOPSIS
+        Discovery reads var files in terraform's order and resolves relative CLI paths against WorkDir
+
+    .DESCRIPTION
+        Terraform loads *.auto.tfvars(.json) in ordinal name order ('B' before
+        'a'), last value wins, hidden files included; the suffix is
+        case-sensitive (u.AUTO.TFVARS is not loaded). A relative TF_CLI_CONFIG_FILE / TF_PLUGIN_CACHE_DIR
+        means WorkDir for -Plan / -Apply, so it must mean WorkDir for discovery.
+    #>
+    return Invoke-FakeTerraformWorkDir -Responder (Get-FakeListResponder) -Body {
+        param($workDir, $calls)
+        Set-ListTestFiles -WorkDir $workDir -Files @{ 'a.auto.tfvars' = ''; 'B.auto.tfvars' = ''; 'c.auto.tfvars.json' = '{}'; 'terraform.tfvars.json' = '{}'; '.h.auto.tfvars' = ''; 'u.AUTO.TFVARS' = '' }
+        $hidden = Get-Item -LiteralPath (Join-Path $workDir '.h.auto.tfvars') -Force
+        $hidden.Attributes = $hidden.Attributes -bor [System.IO.FileAttributes]::Hidden
+        $env:TF_CLI_CONFIG_FILE = 'dev.tfrc'
+        $env:TF_PLUGIN_CACHE_DIR = 'plugin-cache'
+
+        $found = Find-Resources 6>$null
+
+        $expected = @('terraform.tfvars', 'terraform.tfvars.json', '.h.auto.tfvars', 'B.auto.tfvars', 'a.auto.tfvars', 'c.auto.tfvars.json') | ForEach-Object { "-var-file=$(Join-Path $workDir $_)" }
+        $ok = (Assert-ListTest $found 'discovery should succeed') -and
+            (Assert-ListTest ($env:TF_CLI_CONFIG_FILE -eq 'dev.tfrc' -and $env:TF_PLUGIN_CACHE_DIR -eq 'plugin-cache') 'TF_CLI_CONFIG_FILE / TF_PLUGIN_CACHE_DIR were not restored')
+        foreach ($call in $calls) {
+            $what = "terraform $($call.Args -join ' ')"
+            $ok = $ok -and
+                (Assert-ListTest ($call.CliConfig -eq (Join-Path $workDir 'dev.tfrc')) "$what used TF_CLI_CONFIG_FILE=$($call.CliConfig)") -and
+                (Assert-ListTest ($call.PluginCache -eq (Join-Path $workDir 'plugin-cache')) "$what used TF_PLUGIN_CACHE_DIR=$($call.PluginCache)")
+            if ($call.Args[0] -eq 'apply') {
+                $varFiles = @($call.Args | Where-Object { $_ -like '-var-file=*' })
+                $ok = $ok -and (Assert-ListTest (($varFiles -join '|') -ceq ($expected -join '|')) "$what var files in wrong order: $($varFiles -join ', ')")
+            }
+        }
+        return $ok
+    }
+}
+
+function Test-HybridConfigGated {
+    <#
+    .SYNOPSIS
+        The hybrid config data source is emitted only for a queried result, whatever -Enable says
+
+    .DESCRIPTION
+        An unqueried (disabled) type keeps its empty placeholder, so the data
+        alone decides; tying the gate to -Enable as well would make the golden
+        test depend on the -Enable the suite was started with.
+    #>
+    $savedFlag = $script:EnableHybridConfig
+    try {
+        $outputs = @{}
+        foreach ($flag in @($false, $true)) {
+            $script:EnableHybridConfig = $flag
+            # The header's generation timestamp is not part of the comparison
+            $outputs["placeholder-$flag"] = (Invoke-SharedValuesGeneration -ExtraData @{ hybrid_config = @{} } 6>$null) -replace '# Generated on .*', ''
+            $outputs["queried-$flag"] = (Invoke-SharedValuesGeneration -ExtraData @{ hybrid_config = @{ timestamp = 't'; source = 'terraform_query' } } 6>$null) -replace '# Generated on .*', ''
+        }
+        return (Assert-ListTest ($outputs['placeholder-True'] -notmatch 'citrixspa_hybrid_config') 'an unqueried (empty) hybrid config was emitted') -and
+            (Assert-ListTest ($outputs['queried-True'] -match 'citrixspa_hybrid_config') 'a queried hybrid config must be emitted') -and
+            (Assert-ListTest ($outputs['placeholder-False'] -eq $outputs['placeholder-True'] -and $outputs['queried-False'] -eq $outputs['queried-True']) 'generated output depends on -Enable, not on the data')
+    }
+    finally {
+        $script:EnableHybridConfig = $savedFlag
     }
 }
 
@@ -5811,8 +7232,12 @@ function Invoke-TerraformList {
     <#
     .SYNOPSIS
         Main discovery and generation workflow
+
+    .DESCRIPTION
+        $Setup is replaceable so the offline tests can run the flow without
+        provider setup.
     #>
-    param([string[]]$Ids = @())
+    param([scriptblock]$Setup = { Initialize-TerraformSetup })
     
     Write-Header "SPA Resource Discovery and Management"
     
@@ -5824,19 +7249,57 @@ function Invoke-TerraformList {
         Write-Status "Quick mode: Using list data only (use without -q for enhanced mode)"
     }
     
-    if (-not (Initialize-TerraformSetup)) {
+    if (-not (Enter-WorkDirLock)) {
+        return $false
+    }
+    try {
+        return Invoke-ListGeneration -Setup $Setup
+    }
+    finally {
+        Exit-WorkDirLock
+    }
+}
+
+function Test-AnyTypeEnabled {
+    foreach ($name in @('EnableApps', 'EnablePolicies', 'EnableSessionPolicies', 'EnableSecurityGroups', 'EnableRoutingDomains',
+            'EnableHybridConfig', 'EnableTerminateAccess', 'EnableCertificates', 'EnableBrowserMode')) {
+        if (Get-Variable -Name $name -Scope Script -ValueOnly) { return $true }
+    }
+    return $false
+}
+
+function Invoke-ListGeneration {
+    <#
+    .SYNOPSIS
+        -List body; runs while Invoke-TerraformList holds the WorkDir lock
+    #>
+    param([scriptblock]$Setup)
+
+    # -Apply applies a saved tfplan without re-planning, so a plan from an
+    # earlier export must not survive any -List, successful or not.
+    if (-not (Remove-FileVerified -Path $script:PlanOutput)) {
+        return $false
+    }
+    Remove-StaleToolDirs
+    if (-not (Restore-InterruptedPublish)) {
+        return $false
+    }
+
+    $unchanged = 'spa_resources.tf, imports.tf and the terraform state were left unchanged'
+    if (-not (Test-AnyTypeEnabled)) {
+        Write-ErrorMessage "No resource type is enabled (check -Enable); $unchanged"
+        return $false
+    }
+
+    if (-not (& $Setup)) {
         Write-ErrorMessage "Terraform setup failed, aborting workflow"
         return $false
     }
-    
-    # Enable individual queries if IDs are provided
-    if ($Ids.Count -gt 0) {
-        $script:QueryIndividualDetails = $true
-    }
-    
+
     # Discover resources
-    if (-not (Find-Resources -Ids $Ids)) {
-        Write-WarningMessage "Resource discovery had issues, but continuing with generation..."
+    if (-not (Test-IsTrue (Find-Resources))) {
+        Write-ErrorMessage "Discovery failed; $unchanged"
+        return $false
     }
     
     # Show in-memory data summary if in debug mode
@@ -5845,9 +7308,39 @@ function Invoke-TerraformList {
         Write-Status "In-memory data summary: $($memorySummary | ConvertTo-Json -Compress)"
     }
     
-    # Generate terraform configuration
-    if (-not (New-TerraformResources)) {
+    # Generate into a staging directory; WorkDir changes only once every file
+    # was written and spa_resources.tf passed the HCL syntax gate.
+    $staging = $null
+    $keepStaging = $false
+    try {
+        $staging = New-ToolScratchDir -Kind 'output'
+        $script:OutputDir = $staging
+        $generated = New-TerraformResources
+        if (-not (Test-IsTrue $generated)) {
+            Write-ErrorMessage "Generating spa_resources.tf / imports.tf failed (see errors above); $unchanged"
+            return $false
+        }
+
+        $published = Publish-GeneratedFiles -From $staging
+        if (-not $published.Ok) {
+            if ($published.Restored) {
+                Write-ErrorMessage "Publishing failed; $unchanged"
+            }
+            else {
+                # Left unmarked with its journal: the sweep keeps it and the next -List retries the restore
+                $keepStaging = $true
+                Write-ErrorMessage "Publishing failed and not everything could be put back; the previous files and state (previous*) are in $staging"
+            }
+            return $false
+        }
+    }
+    catch {
+        Write-ErrorMessage "Generating spa_resources.tf / imports.tf failed: $_"
         return $false
+    }
+    finally {
+        $script:OutputDir = $null
+        if (-not $keepStaging) { Remove-ToolScratchDir -Path $staging }
     }
     
     # Generate summary
@@ -6021,17 +7514,24 @@ function Main {
     $script:QueryIndividualDetails = -not $Quick.IsPresent
     $script:ExtractLocals = $ExtractLocals.IsPresent
     
-    if ($Id.Count -gt 0) {
-        $script:ListDetailsEnabled = $true
-    }
-    
     try {
         $success = $false
         
         # Handle specific operations based on parameter set
-        if ($Clean) {
-            Remove-TempFiles
-            $success = $true
+        if ($Validate) {
+            $success = Invoke-WithWorkDirLock { Test-TerraformConfiguration }
+        }
+        elseif ($Plan) {
+            $success = Invoke-WithWorkDirLock { Invoke-TerraformPlan }
+        }
+        elseif ($Update -or $UpdateDetail) {
+            $success = Invoke-WithWorkDirLock { Show-TerraformUpdate -Detail ([bool]$UpdateDetail) }
+        }
+        elseif ($Apply) {
+            $success = Invoke-WithWorkDirLock { Invoke-TerraformApplyPlan }
+        }
+        elseif ($Clean) {
+            $success = Test-IsTrue (Remove-TempFiles)
         }
         elseif ($Setup) {
             $success = Initialize-TerraformSetup
@@ -6039,23 +7539,8 @@ function Main {
         elseif ($Test) {
             $success = Invoke-Tests
         }
-        elseif ($Validate) {
-            $success = Test-TerraformConfiguration
-        }
-        elseif ($Plan) {
-            $success = Invoke-TerraformPlan
-        }
-        elseif ($Update) {
-            $success = Show-TerraformUpdate -Detail $false
-        }
-        elseif ($UpdateDetail) {
-            $success = Show-TerraformUpdate -Detail $true
-        }
-        elseif ($Apply) {
-            $success = Invoke-TerraformApplyPlan
-        }
         elseif ($List) {
-            $success = Invoke-TerraformList -Ids $Id
+            $success = Invoke-TerraformList
         }
         else {
             # No specific operation - show usage

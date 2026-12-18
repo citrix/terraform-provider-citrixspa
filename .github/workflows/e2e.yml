@@ -101,6 +101,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DESTROY_AFTER: "1"
+      # Sweep orphaned golden resources before apply, and after a failed
+      # destroy. The concurrency group serializes runs within this repo only:
+      # the internal and public repos must not run golden on the same tenant
+      # at the same time, or one run's sweep deletes the other's resources.
+      SWEEP_ORPHANS: "1"
       CITRIX_CUSTOMER_ID: ${{ secrets.CITRIX_CUSTOMER_ID }}
       CITRIX_CLIENT_ID: ${{ secrets.CITRIX_CLIENT_ID }}
       CITRIX_CLIENT_SECRET: ${{ secrets.CITRIX_CLIENT_SECRET }}

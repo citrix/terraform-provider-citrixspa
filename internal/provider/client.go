@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
@@ -457,7 +458,21 @@ func (c *APIClient) makeRequest(ctx context.Context, method, path string, body a
 	}
 
 	fullURL := fmt.Sprintf("%s%s", c.BaseURL, path)
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
+	// wrote records whether the current connection attempt's request was handed
+	// to the transport, so a later failure can tell "never sent" (DNS, dial,
+	// TLS) apart from "sent, outcome unknown" (see RequestSentError). GetConn
+	// resets it because the transport silently retries on a new connection when
+	// a reused one fails before writing anything; that retry's outcome decides.
+	var wrote atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { wrote.Store(false) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wrote.Store(true)
+			}
+		},
+	})
+	req, err := http.NewRequestWithContext(traceCtx, method, fullURL, reqBody)
 	if err != nil {
 		c.Metrics.FailedRequests.Add(1)
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -530,10 +545,15 @@ func (c *APIClient) makeRequest(ctx context.Context, method, path string, body a
 			req.Body = io.NopCloser(bytes.NewBufferString(bodyContent))
 		}
 
+		wrote.Store(false)
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			c.Metrics.FailedRequests.Add(1)
-			return nil, fmt.Errorf("failed to make request (transaction ID: %s): %w", transactionID, err)
+			err = fmt.Errorf("failed to make request (transaction ID: %s): %w", transactionID, err)
+			if wrote.Load() {
+				err = &RequestSentError{Err: err}
+			}
+			return nil, err
 		}
 
 		// Detect regional redirect (307 Temporary Redirect) and surface an actionable error.
@@ -768,16 +788,39 @@ func IsNotFound(err error) bool {
 	return errors.Is(err, ErrNotFound)
 }
 
-// IsInternalServerError reports whether err is an HTTP 500 from the SPA API.
-// Like IsNotFound it classifies on the parsed status code and never on the
-// message text: that text embeds a random transaction ID and a verbatim echo of
-// the caller's own payload, so it can read "status 500" for a response that is
-// not a 500. Only 500 counts — other 5xx statuses come from the gateway rather
-// than the service, and callers here care about partial work the service itself
-// may have done.
-func IsInternalServerError(err error) bool {
+// RequestSentError marks a failure that happened after the request was handed
+// to the transport on the final connection attempt: a timeout, reset or EOF while waiting for the
+// response, or a response whose body could not be read or parsed. The server
+// may have acted on such a request. Failures before the request was written —
+// token acquisition, DNS, connection refused, TLS handshake — are never wrapped.
+// Error and Unwrap pass through, so messages and errors.Is checks are unchanged.
+type RequestSentError struct {
+	Err error
+}
+
+func (e *RequestSentError) Error() string { return e.Err.Error() }
+func (e *RequestSentError) Unwrap() error { return e.Err }
+
+// RequestMayHaveTakenEffect reports whether a failed write may still have been
+// applied by the SPA API, so the caller should not assume nothing changed.
+//
+// True for any 5xx: the service itself can answer 503 after the object is
+// already written (a follow-up step such as the customer-record update fails
+// and nothing rolls the write back), and a 502/504 from the gateway says
+// nothing about whether the service finished. True for a RequestSentError:
+// the request reached the server but its outcome is unknown. False for every
+// 4xx and for every failure before the request was written.
+//
+// Like IsNotFound it classifies on the parsed status code and on what the
+// client observed, never on the message text, which embeds a verbatim echo of
+// the caller's own payload.
+func RequestMayHaveTakenEffect(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusInternalServerError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= http.StatusInternalServerError
+	}
+	var sent *RequestSentError
+	return errors.As(err, &sent)
 }
 
 // handleResponse processes API response and handles common error cases
@@ -786,7 +829,16 @@ func (c *APIClient) handleResponse(ctx context.Context, resp *http.Response, tar
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("failed to read response body: %w", err)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			// The status line already says what the server did; keep it, with
+			// whatever part of the body arrived, instead of an unknown outcome.
+			return &APIError{
+				StatusCode:    resp.StatusCode,
+				TransactionID: resp.Request.Header.Get("Citrix-TransactionId"),
+				Body:          string(body),
+			}
+		}
+		return &RequestSentError{Err: fmt.Errorf("failed to read response body: %w", err)}
 	}
 
 	url := resp.Request.URL.String()
@@ -812,7 +864,7 @@ func (c *APIClient) handleResponse(ctx context.Context, resp *http.Response, tar
 
 	if target != nil && len(body) > 0 && string(body) != "null" {
 		if err := json.Unmarshal(body, target); err != nil {
-			return fmt.Errorf("failed to unmarshal response: %w", err)
+			return &RequestSentError{Err: fmt.Errorf("failed to unmarshal response: %w", err)}
 		}
 	}
 

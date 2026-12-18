@@ -1,5 +1,5 @@
 # StatusDashboard — SPA saas application template
-# Source: SPA SaaS app catalog (internal), sourced 2026-09-17.
+# Source: SPA SaaS app catalog (internal), sourced 2026-12-01.
 # Replace <placeholder> values (URLs, related URLs) before running terraform apply.
 
 resource "citrixspa_routing_domain" "rd_statusdashboard_www_statusdashboard_com" {

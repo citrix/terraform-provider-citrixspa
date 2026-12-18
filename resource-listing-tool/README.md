@@ -429,3 +429,33 @@ When run with `--debug`, the script:
 ## Isolation
 
 This tool runs in complete isolation from other Terraform files in the parent directory, preventing conflicts and ensuring clean execution.
+
+Discovery queries run in a temporary directory inside the working directory (`.spa-discovery-*`,
+removed when discovery ends) that holds only a copy of `provider.tf` and the current query, with its
+own state. Your `terraform.tfvars` / `*.auto.tfvars` (hidden ones too) are passed by path, and the provider is reused
+from the working directory's `terraform init`. A previous run's `spa_resources.tf` / `imports.tf`,
+other `.tf` files, your state, the selected workspace and the backend are never used by a query.
+Variable files are passed in Terraform's load order, and a relative `TF_CLI_CONFIG_FILE` /
+`TF_PLUGIN_CACHE_DIR` is resolved against the working directory. Queries never prompt for input
+(`-input=false`). The working directory's own `terraform init` still runs first, so a `.tf` file there
+that does not parse (for example a hand-broken `spa_resources.tf`) fails `-List`; fix or delete it.
+
+`-List` always deletes the saved `tfplan` first, because `-Apply` applies it without re-planning.
+Generated files are written to a staging directory (`.spa-output-*`) and moved into place only when
+everything succeeded. Together with them, the state of the selected workspace (`terraform.tfstate`
+for `default`, `terraform.tfstate.d/<name>/terraform.tfstate` otherwise) is removed, so a following
+`-Apply` cannot plan against state that describes the old output. This is all or nothing: if any
+file cannot be replaced, the previous files and state are put back. If `-List` is killed while
+replacing them, the next `-List` restores them from the `.spa-output-*` directory (which is kept for
+that), and `-Plan`, `-Apply`, `-Validate` and `-Update` refuse to run until it has. Other workspaces, backups and
+copies are not touched. With a non-local backend, the state is not changed and a warning is printed.
+
+`-List` fails (exit 1) and leaves `spa_resources.tf`, `imports.tf` and the state unchanged if any
+enabled resource type cannot be read, if no resource type is enabled, if generation fails, or if
+the old state cannot be removed. A scratch directory left by an interrupted run is removed by the
+next `-List` or by `-Clean`; `-Clean` first restores a half-published `-List`, so a named
+workspace's previous state is not lost; if that restore fails, `-Clean` deletes nothing and fails.
+`-List`, `-Clean`, `-Plan`, `-Apply`, `-Update` and `-Validate` take a per-directory lock
+(`.spa-manager.lock`), so only one of them runs at a time; another one fails immediately without
+changing anything. In enhanced mode, an item whose detail query fails keeps its list data
+(shown with `-DebugOutput`).

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -563,153 +562,6 @@ func (r *ApplicationResource) completeApplication(ctx context.Context, applicati
 	return nil
 }
 
-// tryRecoverOrphanedApplication searches for an application that may have been partially created
-// by the backend despite returning a 500 error. It uses applicationMatchesPlanned to identify
-// the correct resource via a best-effort heuristic (see that function's comment for details).
-func (r *ApplicationResource) tryRecoverOrphanedApplication(ctx context.Context, app *Application, usingTemplateExplicit bool) *ApplicationListItem {
-	apps, err := r.client.GetApplications(ctx, 0, -1, app.Name, app.Type)
-	if err != nil || apps == nil || len(apps.Applications) == 0 {
-		return nil
-	}
-
-	for _, candidate := range apps.Applications {
-		if r.applicationMatchesPlanned(ctx, &candidate, app, usingTemplateExplicit) {
-			return &candidate
-		}
-	}
-	return nil
-}
-
-// applicationMatchesPlanned uses a best-effort heuristic to decide whether a candidate
-// ApplicationListItem (returned by the API) matches the Application that was sent in the
-// create request. Name and Type must match exactly. For all other fields, a comparison is
-// only performed when the candidate carries a non-zero value; if the candidate's field is
-// the zero value (empty string, false, nil slice) the check is skipped, because partial
-// creation may have left those fields unpersisted. This means the function can return true
-// for a candidate that is missing some fields — it is intentionally permissive to avoid
-// false negatives during orphan recovery.
-func (r *ApplicationResource) applicationMatchesPlanned(ctx context.Context, candidate *ApplicationListItem, planned *Application, usingTemplateExplicit bool) bool {
-	// Name and Type must always match exactly — these are the primary identifiers
-	// used as query filters in tryRecoverOrphanedApplication.
-	if candidate.Name != planned.Name || candidate.Type != planned.Type {
-		return false
-	}
-
-	// For all remaining fields, only reject if the candidate has a non-zero value
-	// that differs from the planned value. A zero value on the candidate (empty string,
-	// false, nil slice) means the field may not have been persisted during partial
-	// creation, so we skip that comparison rather than treating it as a mismatch.
-
-	// String fields — empty string on candidate means potentially not persisted
-	if candidate.Description != "" && candidate.Description != planned.Description {
-		return false
-	}
-	if candidate.URL != "" && candidate.URL != planned.URL {
-		return false
-	}
-	if candidate.Category != "" && candidate.Category != planned.Category {
-		return false
-	}
-	if candidate.TemplateName != "" && candidate.TemplateName != planned.TemplateName {
-		return false
-	}
-	if candidate.Icon != "" && candidate.Icon != planned.Icon {
-		return false
-	}
-
-	// Boolean fields — false is the zero value, so we can only reject when the
-	// candidate is true but planned is false (a definite mismatch). When the
-	// candidate is false, we can't distinguish "not set" from "actually false".
-	if candidate.Hidden && !planned.Hidden {
-		return false
-	}
-	if candidate.AgentlessAccess && !planned.AgentlessAccess {
-		return false
-	}
-	if candidate.MobileSecurity && !planned.MobileSecurity {
-		return false
-	}
-	if candidate.SbsOnlyLaunch && !planned.SbsOnlyLaunch {
-		return false
-	}
-	// using_template is Console-owned (Optional+Computed): when the user omitted it the
-	// Console may set it true even though planned=false, so an omitted value is not a
-	// reliable discriminator and is skipped. When the user set it explicitly, honor a
-	// definite mismatch (candidate true, planned false) like the other boolean fields so
-	// a contradicting candidate is not wrongly adopted.
-	if usingTemplateExplicit && candidate.UsingTemplate && !planned.UsingTemplate {
-		return false
-	}
-
-	// Slice fields — nil/empty on candidate means potentially not persisted
-	if len(candidate.RelatedURLs) > 0 && !stringSlicesEqualSorted(candidate.RelatedURLs, planned.RelatedURLs) {
-		return false
-	}
-	if len(candidate.Keywords) > 0 && !stringSlicesEqualSorted(candidate.Keywords, planned.Keywords) {
-		return false
-	}
-
-	// Locations — only compare if candidate has locations (order-independent)
-	if len(candidate.Locations) > 0 {
-		if len(candidate.Locations) != len(planned.Locations) {
-			return false
-		}
-		locSet := make(map[string]struct{}, len(planned.Locations))
-		for _, loc := range planned.Locations {
-			locSet[loc.UUID+"\x00"+loc.Name] = struct{}{}
-		}
-		for _, loc := range candidate.Locations {
-			if _, ok := locSet[loc.UUID+"\x00"+loc.Name]; !ok {
-				return false
-			}
-		}
-	}
-
-	// Destinations — only compare if candidate has destinations (order-independent)
-	if len(candidate.Destination) > 0 {
-		if len(candidate.Destination) != len(planned.Destination) {
-			return false
-		}
-		destSet := make(map[string]struct{}, len(planned.Destination))
-		for _, d := range planned.Destination {
-			destSet[d.Destination+"\x00"+d.Port+"\x00"+d.Protocol+"\x00"+d.Subtype] = struct{}{}
-		}
-		for _, d := range candidate.Destination {
-			if _, ok := destSet[d.Destination+"\x00"+d.Port+"\x00"+d.Protocol+"\x00"+d.Subtype]; !ok {
-				return false
-			}
-		}
-	}
-
-	tflog.Debug(ctx, "spa-terraform-provider: Found matching orphaned application", map[string]any{
-		"candidate_id":   candidate.ID,
-		"candidate_name": candidate.Name,
-	})
-	return true
-}
-
-// stringSlicesEqualSorted compares two string slices for equality regardless of order.
-func stringSlicesEqualSorted(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	if len(a) == 0 {
-		return true
-	}
-	aCopy := make([]string, len(a))
-	bCopy := make([]string, len(b))
-	copy(aCopy, a)
-	copy(bCopy, b)
-	sort.Strings(aCopy)
-	sort.Strings(bCopy)
-	for i := range aCopy {
-		if aCopy[i] != bCopy[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func (r *ApplicationResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	tflog.Debug(ctx, "spa-terraform-provider: ApplicationResource.Create - Creating application")
 	var data ApplicationResourceModel
@@ -893,70 +745,25 @@ func (r *ApplicationResource) Create(ctx context.Context, req resource.CreateReq
 	// Create the application
 	createdApp, err := r.client.CreateApplication(ctx, app)
 	if err != nil {
-		// On 500 errors, the backend may have partially created the application.
-		// Search by name+type to recover the orphan and save its ID to state,
-		// preventing duplicate incomplete applications on the next apply.
+		// A 5xx or a transport failure after the request was sent may still have
+		// left the application written (the service answers 503 when a step after
+		// the write fails, and does not roll the write back). It is NOT
+		// adopted into state: the API offers nothing (no creator or request ID)
+		// that ties an application to this request, so any match found by name
+		// could belong to someone else and would later be overwritten or
+		// destroyed. The backend rejects duplicate names with 409,
+		// so a retry cannot create a duplicate; the user is pointed at import.
 		//
 		// Classify on the parsed status, never on the error text: the message
-		// embeds a verbatim echo of the payload we just sent, so a validation
-		// error about a URL like "https://portal.example.com/status 500" would
-		// otherwise start an orphan hunt and adopt whatever it found.
-		if IsInternalServerError(err) {
-			tflog.Warn(ctx, "spa-terraform-provider: Create returned 500, attempting to recover orphaned application", map[string]any{
-				"app_name": app.Name,
-				"app_type": app.Type,
-			})
-			recovered := r.tryRecoverOrphanedApplication(ctx, app, !data.UsingTemplate.IsNull() && !data.UsingTemplate.IsUnknown())
-			if recovered != nil {
-				data.ID = types.StringValue(recovered.ID)
-
-				// Computed fields from the plan are still "unknown" at this point.
-				// Terraform requires all values to be known after apply, so set
-				// any remaining unknown computed fields to null before saving state.
-				if data.IconURL.IsUnknown() {
-					data.IconURL = types.StringNull()
-				}
-				if data.PolicyCount.IsUnknown() {
-					data.PolicyCount = types.StringNull()
-				}
-				if data.State.IsUnknown() {
-					data.State = types.StringNull()
-				}
-				if data.Policies.IsUnknown() {
-					data.Policies = types.ListNull(types.ObjectType{
-						AttrTypes: map[string]attr.Type{
-							"type": types.StringType,
-							"data": types.MapType{ElemType: types.StringType},
-						},
-					})
-				}
-				if data.CustomProperties.IsUnknown() {
-					data.CustomProperties = types.MapNull(types.StringType)
-				}
-				if data.CustomerDomainFields.IsUnknown() {
-					data.CustomerDomainFields = types.MapNull(types.StringType)
-				}
-				if data.SSO.IsUnknown() {
-					data.SSO = types.ObjectNull(ssoAttrTypes)
-				}
-				if data.UsingTemplate.IsUnknown() {
-					data.UsingTemplate = types.BoolValue(recovered.UsingTemplate)
-				}
-
-				resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-				resp.Diagnostics.AddWarning(
-					"Partial Creation Detected",
-					fmt.Sprintf(
-						"Application '%s' was partially created by the backend (ID: %s) despite returning a 500 error. "+
-							"The resource has been saved to state to prevent duplicates. "+
-							"Run 'terraform apply' again to update the application to the desired configuration. "+
-							"Original error: %s",
-						app.Name, recovered.ID, err),
-				)
-				return
-			}
+		// embeds a verbatim echo of the payload we just sent.
+		msg := fmt.Sprintf("Unable to create application, got error: %s", err)
+		if RequestMayHaveTakenEffect(err) {
+			msg += fmt.Sprintf("\n\nThe backend may still have created application '%s' (type %s). "+
+				"It was not adopted into state because the provider cannot tell whether this request created it. "+
+				"Check the SPA Console; if the application exists and is yours, bring it under management with 'terraform import'.",
+				app.Name, app.Type)
 		}
-		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to create application, got error: %s", err))
+		resp.Diagnostics.AddError("Client Error", msg)
 		return
 	}
 

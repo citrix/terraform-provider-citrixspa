@@ -1,5 +1,5 @@
 # Runscope — SPA saas application template
-# Source: SPA SaaS app catalog (internal), sourced 2026-09-17.
+# Source: SPA SaaS app catalog (internal), sourced 2026-12-01.
 # Replace <placeholder> values (URLs, related URLs) before running terraform apply.
 
 resource "citrixspa_routing_domain" "rd_runscope_www_runscope_com" {
@@ -42,7 +42,7 @@ resource "citrixspa_application" "app_runscope" {
     type              = "saml"
     assertion_url     = "https://www.runscope.com/saml-signin"
     audience          = "https://www.runscope.com"
-    relay_state       = "c67f4a1b-571e-4b15-8ff5-2b3cf2fa436d"
+    relay_state       = "<relay-state-id>"
     sign_assertion    = "ASSERTION"
     name_id_source    = "email"
     name_id_format    = "emailAddress"

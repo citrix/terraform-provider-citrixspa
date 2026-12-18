@@ -105,7 +105,7 @@ Read-Only:
 - `type` (String) Rule type. Values: `TYPE_TAG`, `TYPE_USERGROUP`, `TYPE_PLATFORM`, `TYPE_MACHINEGROUP`, `TYPE_MULTIURLDOMAIN`.
 - `operator` (String) Rule operator. Values: `OPERATOR_EQ`, `OPERATOR_IN`, etc. When `type` is `TYPE_MULTIURLDOMAIN`, only `OPERATOR_IN` or `OPERATOR_NOT` are present.
 - `tag_source` (String) Source of data retrieval for `TYPE_TAG` rules. Empty string when not applicable. Values: `""`, `NLS`, `CAS`, `EPA`, `ITM`, `ThirdPartyDevicePosture`, `CONTEXTUAL`.
-- `tag_key` (String) Tag key for `TYPE_TAG` rules (e.g., `location-geo-country-isocode`). Empty string when not applicable.
+- `tag_key` (String) Tag key for `TYPE_TAG` rules (e.g., `location-geo-country-isocode`). Empty string when not applicable, and for `tag_source = "EPA"` rules that list EPA tag names in `values`.
 - `values` (List of String) Rule values. Interpretation depends on `type`:
   - `TYPE_USERGROUP`: User or group identifiers in SID or OID format (e.g., `"SID:/..."`, `"OID:/..."`). The special value `"Everyone"` matches all users.
   - `TYPE_TAG`: Values corresponding to the chosen `tag_key` (e.g., ISO country codes).

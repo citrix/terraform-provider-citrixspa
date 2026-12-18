@@ -2,10 +2,14 @@
 # =============================================================================
 # SPA Terraform Provider — E2E orphan sweeper
 # =============================================================================
-# Best-effort deletion of every E2E resource (security groups, access policies,
-# applications, routing domains) whose name/fqdn starts with $PREFIX, via the
-# SPA API. Idempotent — safe to re-run until 0 remain. Used as a safety net
-# when `terraform destroy` fails or leaves orphans.
+# Deletes every E2E resource (security groups, session/access policies,
+# applications, routing domains, terminate-access machine/user records) whose
+# name equals $PREFIX or starts with "$PREFIX-", via the SPA API. The name is
+# the name field (terminate-access records: accountName) or, for routing
+# domains, any DNS label of the fqdn. Idempotent; safe to re-run. Used as a
+# safety net when `terraform destroy` fails or leaves orphans.
+# Exits non-zero unless every list call returned a complete, well-formed
+# response and every matching resource was deleted (or was already gone).
 #
 # Credentials are read from environment variables first (CI), then fall back to
 # terraform.tfvars (local):
@@ -13,6 +17,9 @@
 #   SPA_BASE_URL (default https://api.cloud.com/accessSecurity)
 #   SPA_TOKEN_URL (default https://api.cloud.com)
 #   PREFIX (default "e2e")
+#   CLEANUP_GOLDEN_EXTRA_FQDNS (optional) — space-separated routing-domain FQDNs
+#     to delete on an exact match, for owned domains the prefix cannot match
+#     (the golden IP/CIDR ranges). Set inline by run-golden.sh only.
 #
 # TLS verification is ON by default. Set INSECURE=1 to skip it (dev endpoints).
 # =============================================================================
@@ -37,7 +44,7 @@ if [ -z "${CID}" ] || [ -z "${CLID}" ] || [ -z "${CSEC}" ]; then
   exit 1
 fi
 
-TOK=$(curl -sS -X POST "${TURL}/cctrustoauth2/${CID}/tokens/clients" \
+TOK=$(curl -sS --connect-timeout 10 --max-time 60 -X POST "${TURL}/cctrustoauth2/${CID}/tokens/clients" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   --data-urlencode "grant_type=client_credentials" \
   --data-urlencode "client_id=${CLID}" \
@@ -54,82 +61,140 @@ echo "cleanup: token acquired (len ${#TOK}); sweeping resources with prefix '${P
 export INSECURE="${INSECURE:-0}"
 export BURL CID TOK PREFIX
 
-ccurl() { if [ "${INSECURE:-0}" = "1" ]; then curl -k "$@"; else curl "$@"; fi; }
+# Bounded so a hung connection fails the sweep instead of hanging the job.
+ccurl() { if [ "${INSECURE:-0}" = "1" ]; then curl -k --connect-timeout 10 --max-time 60 "$@"; else curl --connect-timeout 10 --max-time 60 "$@"; fi; }
 export -f ccurl
 
+# del_one <path_id> <id>: path_id is the id pre-encoded by the lister as one
+# path segment, so the id cannot alter the URL structure.
 del_one() {
-  local id="$1" path_id="$1"
-  if [ "${ENCODE:-0}" = "1" ]; then
-    path_id=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$id")
-  fi
-  ccurl -sS -X DELETE "${BURL}/${ENDPOINT}/${path_id}" \
+  local path_id="$1" id="$2" code rc
+  [ -n "$id" ] || return 0
+  case "$path_id" in
+    ""|.|..) printf '000 %s\n' "${id//[[:cntrl:]]/?}"; return 1 ;;
+  esac
+  code=$(ccurl -sS -X DELETE "${BURL}/${ENDPOINT}/${path_id}" \
     -H "Authorization: CWSAuth bearer=${TOK}" \
     -H "Citrix-CustomerId: ${CID}" \
-    -o /dev/null -w "%{http_code} ${id}\n"
+    -o /dev/null -w '%{http_code}')
+  rc=$?
+  # Print the id as a %s argument, never inside curl's -w format; control chars shown as ?.
+  printf '%s %s\n' "${code:-000}" "${id//[[:cntrl:]]/?}"
+  return "$rc"
 }
 export -f del_one
 
-# purge <endpoint> <id-field> [encode]
+# purge <endpoint> <id-field>
 purge() {
-  local endpoint="$1" id_field="$2" encode="${3:-0}" ids_file
+  local endpoint="$1" id_field="$2" ids_file
   ids_file=$(mktemp)
 
-  # Parse the list response defensively: the collection may be a bare JSON array,
-  # a {"items":[...]} envelope, or a {"<name>":[...]} object — extract the first
-  # list of objects, keep those whose name/fqdn starts with $PREFIX.
-  # Fetch the list; on API failure emit a clear warning instead of a false
-  # "0 to delete" (best-effort teardown continues with the other endpoints).
+  # On a list failure warn instead of a false "0 to delete". The response is an
+  # {"items":[...],"totalNum":N} envelope (a bare array is also accepted).
   local raw
   if ! raw=$(ccurl -sS -f "${BURL}/${endpoint}?limit=-1" \
       -H "Authorization: CWSAuth bearer=${TOK}" \
       -H "Citrix-CustomerId: ${CID}" \
       -H "Accept: application/json"); then
-    echo "== ${endpoint}: WARNING: list request failed (API error) — NOT a clean signal; skipping" >&2
-    rm -f "$ids_file"; return 0
+    echo "== ${endpoint}: WARNING: list request failed (API error) — NOT a clean signal" >&2
+    rm -f "$ids_file"; return 1
   fi
 
-  if ! printf '%s' "$raw" | ID_FIELD="${id_field}" python3 -c '
-import sys, json, os
-p = os.environ["PREFIX"]; f = os.environ["ID_FIELD"]
+  # The lister writes NUL-terminated "<path_id> <id>" record pairs to $ids_file
+  # and prints the kept count, then each skipped id (control chars as ?).
+  local meta
+  meta=$(mktemp)
+  if ! printf '%s' "$raw" | EP="${endpoint}" ID_FIELD="${id_field}" IDS_FILE="$ids_file" python3 -c '
+import sys, json, os, urllib.parse
+p = os.environ["PREFIX"]; f = os.environ["ID_FIELD"]; ep = os.environ["EP"]
 d = json.load(sys.stdin)
-if isinstance(d, dict):
-    items = d.get("items")
-    if items is None:
-        lists = [v for v in d.values() if isinstance(v, list)]
-        items = lists[0] if lists else []
-else:
+# The API answers {"items": [...], "totalNum": N}. Any other shape, or fewer
+# items than totalNum (a partial page), is not a clean signal.
+if isinstance(d, list):
     items = d
-out = []
-for a in items:
-    if not isinstance(a, dict):
-        continue
-    name = str(a.get("name") or a.get("fqdn") or "")
-    if name.startswith(p) and f in a:
-        out.append(str(a[f]))
-print("\n".join(out))
-' > "$ids_file"; then
-    echo "== ${endpoint}: WARNING: could not parse list response — NOT a clean signal; skipping" >&2
-    rm -f "$ids_file"; return 0
+elif isinstance(d, dict) and isinstance(d.get("items"), list):
+    items = d["items"]
+    total = d.get("totalNum", d.get("total"))
+    if isinstance(total, int) and not isinstance(total, bool) and total > len(items):
+        sys.stderr.write("== %s: list returned %d of %d items\n" % (ep, len(items), total))
+        sys.exit(3)
+else:
+    sys.stderr.write("== %s: unexpected list response shape\n" % ep)
+    sys.exit(3)
+
+def raw_bytes(s):
+    try:
+        return os.fsencode(s)
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "surrogatepass")
+
+def shown(s):
+    s = "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in s)
+    return s[:80] + "\u2026" if len(s) > 80 else s
+
+# NL/CR/NUL would split an id into several targets; over 1 KiB, xargs could
+# split its path_id/id pair and misalign every following pair.
+def unsafe(i, b):
+    return any(c in i for c in "\n\r\0") or len(b) > 1024
+
+kept, skipped = 0, []
+with open(os.environ["IDS_FILE"], "wb") as out:
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        # Terminate-access records are keyed by accountName; their optional
+        # "name" is a display label and must not decide what gets deleted.
+        if ep.startswith("terminateAccess/"):
+            name = str(a.get("accountName") or "")
+        else:
+            name = str(a.get("name") or a.get("fqdn") or "")
+        # Match at a "-" boundary, so "e2e-golden" does not hit "e2e-golden2-x".
+        if not ((name == p or name.startswith(p + "-")) and f in a):
+            continue
+        i = str(a[f])
+        if not i:
+            continue
+        b = raw_bytes(i)
+        if unsafe(i, b):
+            sys.stderr.write("== %s: WARNING: id contains newline/CR/NUL or exceeds 1024 bytes, NOT deleted: %s\n" % (ep, shown(i)))
+            skipped.append(shown(i))
+            continue
+        out.write(urllib.parse.quote(b, safe="").encode() + b"\0" + b + b"\0")
+        kept += 1
+lines = [str(kept)] + skipped
+sys.stdout.buffer.write("".join(l + "\n" for l in lines).encode("utf-8", "backslashreplace"))
+' > "$meta"; then
+    echo "== ${endpoint}: WARNING: could not parse list response — NOT a clean signal" >&2
+    rm -f "$ids_file" "$meta"; return 1
   fi
 
-  local n
-  n=$(grep -c . "$ids_file" || true)
+  local n skipped
+  n=$(head -n 1 "$meta")
+  skipped=$(( $(wc -l < "$meta") - 1 ))
+  rm -f "$meta"
   echo "== ${endpoint}: ${n} '${PREFIX}' resources to delete"
-  local residual=0
+  local residual="$skipped"
   if [ "$n" -gt 0 ]; then
-    export ENDPOINT="$endpoint" ENCODE="$encode"
-    local results_file
+    export ENDPOINT="$endpoint"
+    local results_file xrc
     results_file=$(mktemp)
     # del_one prints "<http_code> <id>"; keep the raw codes to check residuals.
-    xargs -P 8 -I{} bash -c 'del_one "{}"' < "$ids_file" | tee "$results_file" | sort | uniq -c | sort -rn
+    xargs -0 -x -n 2 -P 8 bash -c 'del_one "$1" "$2"' _ < "$ids_file" | tee "$results_file" | sort | uniq -c | sort -rn
+    xrc=${PIPESTATUS[0]}
     # A DELETE is clean only on 2xx (deleted) or 404 (already gone); curl prints
     # 000 on transport failure. Anything else means the resource may remain.
-    residual=$(awk '$1 !~ /^2[0-9][0-9]$/ && $1 != "404" { c++ } END { print c+0 }' "$results_file")
+    residual=$(awk -v r="$skipped" '$1 !~ /^2[0-9][0-9]$/ && $1 != "404" { c++ } END { print c+r }' "$results_file")
+    # 123 = a del_one failed (counted from its own line); any other non-zero
+    # means xargs aborted and some targets were never attempted.
+    if [ "$xrc" -ne 0 ] && { [ "$xrc" -ne 123 ] || [ "$residual" -eq 0 ]; }; then
+      echo "== ${endpoint}: WARNING: xargs failed (rc=${xrc}) — NOT a clean signal" >&2
+      residual=$((residual + 1))
+    fi
     rm -f "$results_file"
   fi
   rm -f "$ids_file"
   if [ "$residual" -gt 0 ]; then
-    echo "== ${endpoint}: NOT clean — ${residual} of ${n} target(s) failed to delete" >&2
+    echo "== ${endpoint}: NOT clean — ${residual} of $((n + skipped)) target(s) failed to delete" >&2
     return 1
   fi
   return 0
@@ -145,27 +210,34 @@ purge_routing_domains() {
       -H "Authorization: CWSAuth bearer=${TOK}" \
       -H "Citrix-CustomerId: ${CID}" \
       -H "Accept: application/json"); then
-    echo "== routingDomains: WARNING: list request failed (API error) — NOT a clean signal; skipping" >&2
-    return 0
+    echo "== routingDomains: WARNING: list request failed (API error) — NOT a clean signal" >&2
+    return 1
   fi
 
   printf '%s' "$raw" | ccurl_env python3 -c '
 import sys, os, json, urllib.parse, urllib.request
 
 prefix = os.environ["PREFIX"]
+extra  = set(os.environ.get("CLEANUP_GOLDEN_EXTRA_FQDNS", "").split())
 burl   = os.environ["BURL"]
 cid    = os.environ["CID"]
 tok    = os.environ["TOK"]
 insecure = os.environ.get("INSECURE", "0") == "1"
 
 d = json.load(sys.stdin)
-if isinstance(d, dict):
-    items = d.get("items")
-    if items is None:
-        lists = [v for v in d.values() if isinstance(v, list)]
-        items = lists[0] if lists else []
-else:
+# The API answers {"items": [...], "totalNum": N}. Any other shape, or fewer
+# items than totalNum (a partial page), is not a clean signal.
+if isinstance(d, list):
     items = d
+elif isinstance(d, dict) and isinstance(d.get("items"), list):
+    items = d["items"]
+    total = d.get("totalNum", d.get("total"))
+    if isinstance(total, int) and not isinstance(total, bool) and total > len(items):
+        sys.stderr.write("== %s: list returned %d of %d items\n" % ("routingDomains", len(items), total))
+        sys.exit(3)
+else:
+    sys.stderr.write("== %s: unexpected list response shape\n" % "routingDomains")
+    sys.exit(3)
 
 # Match domains where some DNS label is exactly $PREFIX or begins with
 # "$PREFIX-". Golden resources are named "{prefix}-{suffix}", so PREFIX "e2e"
@@ -177,8 +249,10 @@ def matches_prefix(fqdn, prefix):
     return any(label == prefix or label.startswith(prefix + "-")
                for label in fqdn.split("."))
 
+# CLEANUP_GOLDEN_EXTRA_FQDNS are matched exactly, never by prefix, so only those domains are hit.
 targets = [a for a in items if isinstance(a, dict)
-           and matches_prefix(str(a.get("fqdn", "")), prefix)]
+           and (matches_prefix(str(a.get("fqdn", "")), prefix)
+                or str(a.get("fqdn", "")) in extra)]
 print("== routingDomains: %d %r resources to delete" % (len(targets), prefix))
 
 ctx = None
@@ -199,7 +273,7 @@ def req(method, fqdn, body=None):
         r.add_header("Content-Type", "application/json; charset=utf-8")
         r.add_header("X-Content-Type-Options", "nosniff")
     try:
-        with urllib.request.urlopen(r, context=ctx) as resp:
+        with urllib.request.urlopen(r, context=ctx, timeout=60) as resp:
             return resp.status
     except urllib.error.HTTPError as e:
         return e.code
@@ -241,7 +315,7 @@ if residual:
 }
 
 # ccurl_env: run a command with the credentials/config the python helper needs.
-ccurl_env() { PREFIX="$PREFIX" BURL="$BURL" CID="$CID" TOK="$TOK" INSECURE="${INSECURE:-0}" "$@"; }
+ccurl_env() { PREFIX="$PREFIX" CLEANUP_GOLDEN_EXTRA_FQDNS="${CLEANUP_GOLDEN_EXTRA_FQDNS:-}" BURL="$BURL" CID="$CID" TOK="$TOK" INSECURE="${INSECURE:-0}" "$@"; }
 
 # Delete in reverse dependency order. Security groups and session policies use
 # the SINGULAR endpoint. Every sweep fails loudly (non-zero) if a DELETE left a
@@ -249,10 +323,12 @@ ccurl_env() { PREFIX="$PREFIX" BURL="$BURL" CID="$CID" TOK="$TOK" INSECURE="${IN
 # doesn't hide another's and the tenant is never reported clean while resources
 # remain.
 sweep_status=0
-purge "securityGroup"  "id"   0 || sweep_status=1
-purge "sessionPolicy"  "id"   0 || sweep_status=1
-purge "accessPolicy"   "id"   0 || sweep_status=1
-purge "applications"   "id"   0 || sweep_status=1
+purge "securityGroup"  "id" || sweep_status=1
+purge "sessionPolicy"  "id" || sweep_status=1
+purge "accessPolicy"   "id" || sweep_status=1
+purge "applications"   "id" || sweep_status=1
+purge "terminateAccess/machine" "id" || sweep_status=1
+purge "terminateAccess/user"    "id" || sweep_status=1
 purge_routing_domains            || sweep_status=1
 
 if [ "$sweep_status" -ne 0 ]; then

@@ -274,15 +274,14 @@ func TestGenuine404StillRemovesResourceFromState(t *testing.T) {
 
 // --- orphan recovery must key off the status too ----------------------------
 
-// orphanRecoveryMockClient fails every create with the same error and records
-// whether the orphan search ran. A non-nil existing application stands in for
-// one that was already on the tenant before this apply.
+// orphanRecoveryMockClient fails every create with the same error. existing,
+// when set, is returned by any lookup with the planned name+type — whether it predates the apply, was
+// created by another actor mid-apply, or is a genuine half-created orphan, it
+// must never be adopted.
 type orphanRecoveryMockClient struct {
 	SPAClient
 	createErr error
 	existing  *ApplicationListItem
-
-	searched bool
 }
 
 func (m *orphanRecoveryMockClient) CreateApplication(context.Context, *Application) (*Application, error) {
@@ -290,7 +289,6 @@ func (m *orphanRecoveryMockClient) CreateApplication(context.Context, *Applicati
 }
 
 func (m *orphanRecoveryMockClient) GetApplications(_ context.Context, _, _ int, name, appType string) (*ApplicationsResponse, error) {
-	m.searched = true
 	if m.existing != nil && m.existing.Name == name && m.existing.Type == appType {
 		return &ApplicationsResponse{Applications: []ApplicationListItem{*m.existing}}, nil
 	}
@@ -345,10 +343,10 @@ func TestOrphanRecoveryUsesStatusCodeNotErrorText(t *testing.T) {
 	createResp := runApplicationCreate(t, m)
 
 	if !createResp.Diagnostics.HasError() {
-		t.Error("a failed create must surface an error diagnostic")
+		t.Fatal("a failed create must surface an error diagnostic")
 	}
-	if m.searched {
-		t.Errorf("orphan recovery ran for an HTTP %d whose text merely contains %q",
+	if strings.Contains(createResp.Diagnostics.Errors()[0].Detail(), "terraform import") {
+		t.Errorf("an HTTP %d whose text merely contains %q was treated as a server error: it got the import hint",
 			poisoned.StatusCode, "status 500")
 	}
 }
@@ -383,36 +381,52 @@ func TestOrphanRecoveryDoesNotAdoptAForeignApplicationOnNon500(t *testing.T) {
 	}
 }
 
-// The other half: a genuine 500 may really have left a half-created
-// application behind, so recovery must still run and still adopt it.
-func TestGenuine500StillRecoversOrphanedApplication(t *testing.T) {
-	planned := testApplicationState()
-	m := &orphanRecoveryMockClient{
-		createErr: &APIError{
-			StatusCode:    http.StatusInternalServerError,
-			TransactionID: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
-			Body:          `{"detail":"Internal Server Error"}`,
-		},
-		existing: &ApplicationListItem{
-			ID:   "orphaned-application",
-			Name: planned.Name.ValueString(),
-			Type: planned.Type.ValueString(),
-		},
+func genuine500() *APIError {
+	return &APIError{
+		StatusCode:    http.StatusInternalServerError,
+		TransactionID: "cccccccc-dddd-eeee-ffff-000000000000",
+		Body:          `{"detail":"Internal Server Error"}`,
 	}
+}
 
-	createResp := runApplicationCreate(t, m)
+// After a genuine 500, an application with the planned name and type
+// is never adopted. The API cannot tell whether this request created it — it
+// may predate the apply, or another actor may have created it after our failed
+// POST — so binding it would let a later apply overwrite it or destroy delete it.
+// The user gets an error that points at terraform import instead.
+func TestGenuine500NeverAdoptsAnApplicationWithThePlannedName(t *testing.T) {
+	cases := map[string]string{
+		"pre-existing before the apply":           "pre-existing-application",
+		"created by another actor after the POST": "foreign-application",
+		"possibly our own half-created orphan":    "orphaned-application",
+	}
+	for desc, id := range cases {
+		t.Run(desc, func(t *testing.T) {
+			planned := testApplicationState()
+			m := &orphanRecoveryMockClient{
+				createErr: genuine500(),
+				existing: &ApplicationListItem{
+					ID:   id,
+					Name: planned.Name.ValueString(),
+					Type: planned.Type.ValueString(),
+				},
+			}
 
-	if !m.searched {
-		t.Fatal("a genuine 500 must still trigger the orphan recovery search")
-	}
-	if createResp.State.Raw.IsNull() {
-		t.Fatal("a recovered orphan must be saved to state")
-	}
-	var recovered ApplicationResourceModel
-	if d := createResp.State.Get(context.Background(), &recovered); d.HasError() {
-		t.Fatalf("state get: %v", d)
-	}
-	if recovered.ID.ValueString() != "orphaned-application" {
-		t.Errorf("expected the orphan to be adopted, got id=%q", recovered.ID.ValueString())
+			resp := runApplicationCreate(t, m)
+
+			if !resp.State.Raw.IsNull() {
+				var got ApplicationResourceModel
+				if d := resp.State.Get(context.Background(), &got); !d.HasError() && got.ID.ValueString() != "" {
+					t.Fatalf("a 500 adopted application %q into state", got.ID.ValueString())
+				}
+			}
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("a 500 must surface an error diagnostic")
+			}
+			detail := resp.Diagnostics.Errors()[0].Detail()
+			if !strings.Contains(detail, "terraform import") {
+				t.Errorf("a 500 error should point at terraform import, got: %s", detail)
+			}
+		})
 	}
 }

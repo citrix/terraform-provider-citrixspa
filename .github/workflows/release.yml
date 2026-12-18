@@ -74,6 +74,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      # GoReleaser is pinned to an exact release and its archive is checked
+      # against a SHA256 stored here, not against the release's own
+      # checksums.txt. This job holds release credentials, so it must never run
+      # a binary we have not pinned (CWE-494).
+      # Update the version together with the SHA256 below. Take the hash from
+      # the goreleaser_Linux_x86_64.tar.gz line of that release's checksums.txt,
+      # only after `cosign verify-blob` with GoReleaser's release-workflow
+      # certificate identity and the checksums.txt.sigstore.json bundle succeeds.
+      GORELEASER_VERSION: v2.20.1
+      GORELEASER_SHA256: 79e0589ca9efd70e8db85158a21334cbb57811d4034b39b61d55789f361341a5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +94,19 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: true
+      - name: Install GoReleaser (pinned version, SHA256-verified)
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/goreleaser"
+          tarball="goreleaser_Linux_x86_64.tar.gz"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "${dir}/${tarball}" \
+            "https://github.com/goreleaser/goreleaser/releases/download/${GORELEASER_VERSION}/${tarball}"
+          # Fails the job on any mismatch, before anything from the archive runs.
+          echo "${GORELEASER_SHA256}  ${dir}/${tarball}" | sha256sum --check --strict -
+          tar -xzf "${dir}/${tarball}" -C "$dir" goreleaser
+          echo "$dir" >> "$GITHUB_PATH"
+          "${dir}/goreleaser" --version
       - name: Import GPG key
         uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
         id: import_gpg
@@ -115,12 +139,9 @@ jobs:
           echo "----- release notes -----"
           cat "$notes"
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
-        with:
-          distribution: goreleaser
-          version: latest
-          args: release --clean --release-notes=${{ steps.notes.outputs.path }}
+        run: goreleaser release --clean --release-notes="$RELEASE_NOTES"
         env:
+          RELEASE_NOTES: ${{ steps.notes.outputs.path }}
           # GitHub sets the GITHUB_TOKEN secret automatically.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # GPG fingerprint used by GoReleaser to sign the SHA256SUMS checksum
@@ -133,4 +154,5 @@ jobs:
         # are always the changelog regardless of how the tag was created.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file "${{ steps.notes.outputs.path }}"
+          RELEASE_NOTES: ${{ steps.notes.outputs.path }}
+        run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file "$RELEASE_NOTES"

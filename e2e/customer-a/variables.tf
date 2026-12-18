@@ -35,7 +35,7 @@ variable "max_concurrent" {
 }
 
 variable "name_prefix" {
-  description = "Prefix applied to every E2E-created resource. cleanup.sh sweeps resources whose name/fqdn starts with this value."
+  description = "Prefix for every golden resource name (\"<name_prefix>-golden-...\"). Letters, digits, \"_\" and \"-\" only; run-golden.sh sweeps by it."
   type        = string
   default     = "e2e"
 }

@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/defaults"
@@ -58,8 +60,6 @@ func TestAccessPolicyRedirectSBSHasDefault(t *testing.T) {
 	}
 }
 
-// TestValidateTagRuleConfig verifies that TYPE_TAG rules require non-empty
-// tag_source and tag_key, while other rule types are unaffected.
 func TestValidateTagRuleConfig(t *testing.T) {
 	tagRule := func(source, key string) RuleResourceModel {
 		return RuleResourceModel{
@@ -69,6 +69,11 @@ func TestValidateTagRuleConfig(t *testing.T) {
 			TagKey:    types.StringValue(key),
 		}
 	}
+	epaOp := func(source, key, op string) RuleResourceModel {
+		r := tagRule(source, key)
+		r.Operator = types.StringValue(op)
+		return r
+	}
 	model := func(rules ...RuleResourceModel) AccessPolicyResourceModel {
 		return AccessPolicyResourceModel{
 			AccessRules: []AccessRuleResourceModel{{Rules: rules}},
@@ -76,25 +81,13 @@ func TestValidateTagRuleConfig(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		data      AccessPolicyResourceModel
-		wantCount int
+		name     string
+		data     AccessPolicyResourceModel
+		wantWarn int
 	}{
-		{
-			name:      "valid tag rule",
-			data:      model(tagRule("ITM", "location-geo-country-isocode")),
-			wantCount: 0,
-		},
-		{
-			name:      "empty tag_source and tag_key",
-			data:      model(tagRule("", "")),
-			wantCount: 2,
-		},
-		{
-			name:      "empty tag_source only",
-			data:      model(tagRule("", "some-key")),
-			wantCount: 1,
-		},
+		{name: "valid tag rule", data: model(tagRule("ITM", "location-geo-country-isocode")), wantWarn: 0},
+		{name: "empty tag_source and tag_key", data: model(tagRule("", "")), wantWarn: 1},
+		{name: "empty tag_source with tag_key", data: model(tagRule("", "some-key")), wantWarn: 0},
 		{
 			name: "null tag fields on tag rule",
 			data: model(RuleResourceModel{
@@ -103,37 +96,107 @@ func TestValidateTagRuleConfig(t *testing.T) {
 				TagSource: types.StringNull(),
 				TagKey:    types.StringNull(),
 			}),
-			wantCount: 2,
+			wantWarn: 1,
 		},
 		{
-			name: "non-tag rule with empty tag fields is fine",
+			name: "non-tag rule with empty tag fields",
 			data: model(RuleResourceModel{
 				Type:      types.StringValue("TYPE_USERGROUP"),
 				Operator:  types.StringValue("OPERATOR_IN"),
 				TagSource: types.StringValue(""),
 				TagKey:    types.StringValue(""),
 			}),
-			wantCount: 0,
+			wantWarn: 0,
 		},
 		{
-			name: "unknown tag fields defer to apply",
+			name: "unknown tag fields",
 			data: model(RuleResourceModel{
 				Type:      types.StringValue("TYPE_TAG"),
 				Operator:  types.StringValue("OPERATOR_IN"),
 				TagSource: types.StringUnknown(),
 				TagKey:    types.StringUnknown(),
 			}),
-			wantCount: 0,
+			wantWarn: 0,
 		},
+		{name: "epa source with empty tag_key", data: model(tagRule("EPA", "")), wantWarn: 0},
+		{name: "epa source with null tag_key", data: model(RuleResourceModel{
+			Type:      types.StringValue("TYPE_TAG"),
+			Operator:  types.StringValue("OPERATOR_IN"),
+			TagSource: types.StringValue("EPA"),
+			TagKey:    types.StringNull(),
+		}), wantWarn: 0},
+		{name: "epa source with tag name as tag_key", data: model(tagRule("EPA", "RestrictSPA")), wantWarn: 0},
+		{name: "epa source with EPA as tag_key", data: model(tagRule("EPA", "EPA")), wantWarn: 0},
+		{name: "lowercase epa source with empty tag_key", data: model(tagRule("epa", "")), wantWarn: 1},
+		{name: "ITM source with empty tag_key", data: model(tagRule("ITM", "")), wantWarn: 1},
+		{name: "NLS source with empty tag_key", data: model(tagRule("NLS", "")), wantWarn: 1},
+		{name: "CAS source with empty tag_key", data: model(tagRule("CAS", "")), wantWarn: 1},
+		{name: "ThirdPartyDevicePosture source with empty tag_key", data: model(tagRule("ThirdPartyDevicePosture", "")), wantWarn: 1},
+		{name: "CONTEXTUAL source with empty tag_key", data: model(tagRule("CONTEXTUAL", "")), wantWarn: 1},
+		{name: "unknown tag_source with empty tag_key", data: model(RuleResourceModel{
+			Type:      types.StringValue("TYPE_TAG"),
+			Operator:  types.StringValue("OPERATOR_IN"),
+			TagSource: types.StringUnknown(),
+			TagKey:    types.StringValue(""),
+		}), wantWarn: 0},
+		{name: "epa source with unknown tag_key", data: model(RuleResourceModel{
+			Type:      types.StringValue("TYPE_TAG"),
+			Operator:  types.StringValue("OPERATOR_IN"),
+			TagSource: types.StringValue("EPA"),
+			TagKey:    types.StringUnknown(),
+		}), wantWarn: 0},
+		{name: "itm source with unknown tag_key", data: model(RuleResourceModel{
+			Type:      types.StringValue("TYPE_TAG"),
+			Operator:  types.StringValue("OPERATOR_IN"),
+			TagSource: types.StringValue("ITM"),
+			TagKey:    types.StringUnknown(),
+		}), wantWarn: 0},
+		{name: "epa empty tag_key with OPERATOR_LTE", data: model(epaOp("EPA", "", "OPERATOR_LTE")), wantWarn: 0},
+		{name: "epa empty tag_key with OPERATOR_GTE", data: model(epaOp("EPA", "", "OPERATOR_GTE")), wantWarn: 0},
+		{name: "epa empty tag_key with OPERATOR_RANGE", data: model(epaOp("EPA", "", "OPERATOR_RANGE")), wantWarn: 0},
+		{name: "mixed rules", data: model(tagRule("EPA", ""), tagRule("ITM", "")), wantWarn: 1},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			diags := validateTagRuleConfig(tc.data)
-			if got := diags.ErrorsCount(); got != tc.wantCount {
-				t.Fatalf("expected %d errors, got %d: %v", tc.wantCount, got, diags.Errors())
+			if got := diags.ErrorsCount(); got != 0 {
+				t.Fatalf("expected no errors, got %d: %v", got, diags.Errors())
+			}
+			if got := diags.WarningsCount(); got != tc.wantWarn {
+				t.Fatalf("expected %d warnings, got %d: %v", tc.wantWarn, got, diags.Warnings())
 			}
 		})
+	}
+}
+
+func TestValidateTagRuleConfigDiagnosticPaths(t *testing.T) {
+	rule := func(source, key string) RuleResourceModel {
+		return RuleResourceModel{
+			Type:      types.StringValue("TYPE_TAG"),
+			Operator:  types.StringValue("OPERATOR_IN"),
+			TagSource: types.StringValue(source),
+			TagKey:    types.StringValue(key),
+		}
+	}
+	data := AccessPolicyResourceModel{
+		AccessRules: []AccessRuleResourceModel{{Rules: []RuleResourceModel{rule("EPA", ""), rule("ITM", "")}}},
+	}
+	diags := validateTagRuleConfig(data)
+	base := path.Root("access_rules").AtListIndex(0).AtName("rules")
+
+	if errs := diags.Errors(); len(errs) != 0 {
+		t.Fatalf("expected no errors, got %d: %v", len(errs), errs)
+	}
+	warns := diags.Warnings()
+	if len(warns) != 1 {
+		t.Fatalf("expected 1 warning, got %d: %v", len(warns), warns)
+	}
+	if got := warns[0].(diag.DiagnosticWithPath).Path(); !got.Equal(base.AtListIndex(1).AtName("tag_key")) {
+		t.Fatalf("warning path = %s", got)
+	}
+	if got := warns[0].Summary(); got != "Empty tag_key on TYPE_TAG rule" {
+		t.Fatalf("warning summary = %q", got)
 	}
 }
 
@@ -236,13 +299,6 @@ func TestAccessRulesHasUnknownNestedBlocks(t *testing.T) {
 	}
 }
 
-// TestAccessRulesHasUnknownMaps pins the deliberate exception: map attributes
-// never force ValidateConfig to defer. A types.Map holds an unknown map, and an
-// unknown element inside a known one, without a conversion error, so neither
-// shape can break the whole-model Get that validation starts with. Deferring on
-// them would silence every unrelated check — a TYPE_TAG rule missing tag_source,
-// say — on any resource that wires one sub-rule's metadata to an apply-time
-// expression.
 func TestAccessRulesHasUnknownMaps(t *testing.T) {
 	strMap := types.MapType{ElemType: types.StringType}
 	elemType := types.ObjectType{AttrTypes: map[string]attr.Type{"metadata": strMap}}

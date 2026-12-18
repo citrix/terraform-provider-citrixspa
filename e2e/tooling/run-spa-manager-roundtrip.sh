@@ -125,8 +125,8 @@ if ! command -v pwsh >/dev/null 2>&1; then
   exit 1
 fi
 
-# Clean any state/generated files from a previous run — leftovers cause
-# spa_manager to short-circuit discovery and emit an empty config.
+# Clean any state/generated files from a previous run so passes 1 and 2 start
+# from scratch (pass 3 deliberately keeps them).
 clean_tool_dir() {
   rm -f "${TOOL_DIR}/spa_resources.tf" "${TOOL_DIR}/imports.tf" "${TOOL_DIR}/provider.tf" \
         "${TOOL_DIR}/management_summary.md" "${TOOL_DIR}/terraform.tfstate" \
@@ -148,8 +148,12 @@ discover_and_plan() {
   local label="$1" plan_file="$2"
   shift 2
 
-  info "[${label}] Cleaning tool directory before discovery..."
-  clean_tool_dir
+  if [ "${KEEP_LEFTOVERS:-0}" = "1" ]; then
+    info "[${label}] Keeping the previous run's output in the tool directory..."
+  else
+    info "[${label}] Cleaning tool directory before discovery..."
+    clean_tool_dir
+  fi
 
   info "[${label}] Running spa_manager.ps1 -List $*..."
   ( cd "${TOOL_DIR}" && TF_CLI_CONFIG_FILE="${TERRAFORMRC}" pwsh ./spa_manager.ps1 -List "$@" ) \
@@ -286,11 +290,65 @@ if ! diff -u "${plan_literal}.norm" "${plan_locals}.norm" > "${plan_diff}" 2>&1;
   locals_failed=1
 fi
 
-rm -f "${plan_literal}" "${plan_locals}" "${plan_diff}" \
-      "${plan_literal}.norm" "${plan_locals}.norm"
+rm -f "${plan_literal}" "${plan_locals}" "${plan_diff}" "${plan_locals}.norm"
 
 if [ "${locals_failed}" -ne 0 ]; then
+  rm -f "${plan_literal}.norm"
   exit 1
 fi
 
-info "spa_manager discovery round-trip PASSED for both the literal and -ExtractLocals passes. Teardown will run next."
+# --- pass 3: re-run over the previous output -----------------------------------
+# Uncleaned dir plus planted leftovers (bogus import, stale plan/state, orphan and
+# user .spa-discovery-* dirs); the plan must still equal pass 1's.
+cp "${TOOL_DIR}/imports.tf" "${TOOL_DIR}/imports.tf.e2e-orig"
+cat >> "${TOOL_DIR}/imports.tf" <<'EOF'
+
+import {
+  to = citrixspa_application.e2e_leftover_missing
+  id = "00000000-0000-0000-0000-00000000dead"
+}
+EOF
+printf 'stale plan' > "${TOOL_DIR}/tfplan"
+printf '{"version":4,"terraform_version":"1.5.0","serial":1,"lineage":"e2e-stale","outputs":{},"resources":[]}' \
+  > "${TOOL_DIR}/terraform.tfstate"
+orphan="${TOOL_DIR}/.spa-discovery-0123456789abcdef0123456789abcdef"
+mkdir -p "${orphan}" && touch "${orphan}/.spa-manager-scratch"
+user_dir="${TOOL_DIR}/.spa-discovery-user-notes"
+mkdir -p "${user_dir}"
+
+# Never leave the planted files in the checkout, whatever the outcome
+remove_planted() {
+  rm -rf "${user_dir}" "${orphan}"
+  if grep -q 'e2e_leftover_missing' "${TOOL_DIR}/imports.tf" 2>/dev/null; then
+    mv -f "${TOOL_DIR}/imports.tf.e2e-orig" "${TOOL_DIR}/imports.tf"
+  fi
+  rm -f "${TOOL_DIR}/imports.tf.e2e-orig"
+  grep -q 'stale plan' "${TOOL_DIR}/tfplan" 2>/dev/null && rm -f "${TOOL_DIR}/tfplan"
+  grep -q 'e2e-stale' "${TOOL_DIR}/terraform.tfstate" 2>/dev/null && rm -f "${TOOL_DIR}/terraform.tfstate"
+  return 0
+}
+
+rerun_failed=0
+fail_rerun() { error "[rerun-over-leftovers] FAILED: $1"; rerun_failed=1; }
+plan_rerun="$(mktemp)"
+if KEEP_LEFTOVERS=1 discover_and_plan "rerun-over-leftovers" "${plan_rerun}"; then
+  [ -e "${TOOL_DIR}/tfplan" ] && fail_rerun "the stale tfplan survived -List"
+  grep -q 'e2e-stale' "${TOOL_DIR}/terraform.tfstate" 2>/dev/null && fail_rerun "the stale terraform.tfstate survived -List"
+  grep -q 'e2e_leftover_missing' "${TOOL_DIR}/imports.tf" && fail_rerun "the planted leftover import was not replaced"
+  [ -e "${orphan}" ] && fail_rerun "the orphaned scratch directory was not removed"
+  [ -d "${user_dir}" ] || fail_rerun "an unmarked directory named .spa-discovery-* was deleted"
+  leftover="$(find "${TOOL_DIR}" -maxdepth 1 -type d -name '.spa-*' ! -name "$(basename "${user_dir}")" | head -1)"
+  [ -n "${leftover}" ] && fail_rerun "scratch directory left behind: ${leftover}"
+  strip_plan_progress "${plan_rerun}" > "${plan_rerun}.norm"
+  if ! diff -u "${plan_literal}.norm" "${plan_rerun}.norm" > "${plan_rerun}.diff" 2>&1; then
+    fail_rerun "plan differs from the pass-1 plan:"
+    head -60 "${plan_rerun}.diff"
+  fi
+else
+  rerun_failed=1
+fi
+remove_planted
+rm -f "${plan_rerun}" "${plan_rerun}.norm" "${plan_rerun}.diff" "${plan_literal}.norm"
+[ "${rerun_failed}" -eq 0 ] || exit 1
+
+info "spa_manager discovery round-trip PASSED for the literal, -ExtractLocals and re-run passes. Teardown will run next."

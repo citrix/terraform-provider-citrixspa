@@ -30,7 +30,7 @@ scenario additionally needs Customer B.
 
 | Scenario | Script | What it checks |
 |----------|--------|----------------|
-| `golden` | `run-golden.sh` | Applies `customer-a/` and asserts there is no drift from the reference config. |
+| `golden` | `run-golden.sh` | Applies `customer-a/` and asserts there is no drift from the reference config. Names use `<name_prefix>-golden`; the prefix is read back from Terraform after init and must be letters, digits, `_` and `-` only. Set it with `TF_VAR_name_prefix` or a tfvars file; `TF_CLI_ARGS*` is refused. With `SWEEP_ORPHANS=1` (set in CI; serialized runs only; refused unless `customer-a/` matches git apart from Terraform's own `.terraform/`, lock and state files) and no golden resources in state, it first sweeps orphaned golden resources and the golden IP routing domains, and after a destroy that fails twice it sweeps the leftovers; never when the state cannot be read. A failed destroy always fails the run. The golden IP routing domains are the same for every prefix, so a separate prefix does not isolate two runs on one tenant. |
 | `tooling` | `tooling/run-spa-manager-roundtrip.sh` | The discovery tool (`spa_manager.ps1`) reproduces the tenant's live state. |
 | `migrate` | `tooling/run-migrate-e2e.sh` | Migrates Customer A → Customer B (with a guarded pre-clean of B). |
 | `tests` | `run-tests.sh` | Go unit tests + acceptance tests (`TF_ACC`) against Customer A. |
@@ -77,7 +77,10 @@ and the `*_B` variants (Customer B).
 | `tooling/run-spa-manager-roundtrip.sh` | Discovery round-trip |
 | `tooling/run-migrate-e2e.sh` | Two-tenant migration |
 | `tooling/run-migrate-cleanup.sh` | Manual cleanup after a `KEEP_RESOURCES=1` migrate run |
-| `cleanup.sh` | Best-effort API sweep by prefix (fallback) |
+| `cleanup.sh` | API sweep by prefix, including terminate-access machine/user records, plus exact `CLEANUP_GOLDEN_EXTRA_FQDNS` routing domains; prefix matches at a `-` boundary; exits non-zero if any list fails, returns an unexpected shape or fewer items than `totalNum`, or any delete fails (fallback) |
+| `tooling/test_cleanup_hostile_ids.py` | Offline hostile-id regression check for `cleanup.sh`; run with `python3 tooling/test_cleanup_hostile_ids.py` against a loopback stub, no tenant needed |
+| `tooling/test_cleanup_sweep_status.py` | Offline check that `cleanup.sh` fails on list/parse errors, unexpected list shapes and partial pages, that `CLEANUP_GOLDEN_EXTRA_FQDNS` matches exactly, that the prefix matches at a `-` boundary and that terminate-access records match on `accountName`; `python3 tooling/test_cleanup_sweep_status.py`, no tenant needed |
+| `tooling/test_run_golden.py` | Offline check of `run-golden.sh`: prefix validation, `SWEEP_ORPHANS` gates, teardown exit codes and SIGTERM handling, with fake `terraform`/`make`/`cleanup.sh`; `python3 tooling/test_run_golden.py`, no tenant needed |
 
 The reference configuration is an intentionally small starter set (a web app, a
 SaaS app, routing domains, and an access policy); more cases will be added.

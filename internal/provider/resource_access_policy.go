@@ -260,13 +260,13 @@ func (r *AccessPolicyResource) Schema(ctx context.Context, req resource.SchemaRe
 										Required:            true,
 									},
 									"tag_source": schema.StringAttribute{
-										MarkdownDescription: "Source of data retrieval for `TYPE_TAG` rules. May be omitted (or set to `\"\"`) when not applicable (including when `type` is `TYPE_MULTIURLDOMAIN`). Valid values: `\"\"`, `NLS`, `CAS`, `EPA`, `ITM`, `ThirdPartyDevicePosture`, `CONTEXTUAL`.",
+										MarkdownDescription: "Source of data retrieval for `TYPE_TAG` rules. May be omitted (or set to `\"\"`) when not applicable (including when `type` is `TYPE_MULTIURLDOMAIN`). For `TYPE_TAG`, an empty `tag_source` matches the `tag_key` from any tag source. Valid values: `\"\"`, `NLS`, `CAS`, `EPA`, `ITM`, `ThirdPartyDevicePosture`, `CONTEXTUAL`.",
 										Optional:            true,
 										Computed:            true,
 										Default:             stringdefault.StaticString(""),
 									},
 									"tag_key": schema.StringAttribute{
-										MarkdownDescription: "Tag key for `TYPE_TAG` rules (e.g., `location-geo-country-isocode`). May be omitted (or set to `\"\"`) when not applicable (including when `type` is `TYPE_MULTIURLDOMAIN`).",
+										MarkdownDescription: "Tag key for `TYPE_TAG` rules (e.g., `location-geo-country-isocode`). For `tag_source = \"EPA\"`, set `tag_key` to `\"\"` and list EPA tag names in `values` to match a device that has any of them; `tag_key = \"EPA\"` matches only a device tag literally named `EPA`. This empty-key EPA form is evaluated only for `OPERATOR_IN`, `OPERATOR_EQ` and `OPERATOR_NOT`; with other operators the rule does not match, and the policy engine can fail to evaluate the policy when a listed tag is present. With any other `tag_source`, an empty `tag_key` finds no device tag, so the rule does not match for `OPERATOR_IN`, `OPERATOR_EQ` and the other value operators but matches every device for `OPERATOR_NOT` with non-empty `values`; this produces a plan warning. Omit (or set to `\"\"`) for other rule types, including `TYPE_MULTIURLDOMAIN`.",
 										Optional:            true,
 										Computed:            true,
 										Default:             stringdefault.StaticString(""),
@@ -292,10 +292,8 @@ func (r *AccessPolicyResource) Schema(ctx context.Context, req resource.SchemaRe
 	}
 }
 
-// ValidateConfig enforces that TYPE_TAG rules carry non-empty tag_source and
-// tag_key. Those attributes are Optional+Computed (Default "") so non-tag rules
-// can omit them, which removed the schema-level Required guard; this restores a
-// plan-time error for tag rules that leave them empty.
+// ValidateConfig runs plan-time checks: TYPE_TAG rule fields, enhanced security
+// settings and deprecated user/group usage, deferring when access_rules is unknown.
 func (r *AccessPolicyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	// access_rules (and its nested rules) are collections that Config.Get decodes
 	// into Go slices, which fails with a conversion error when any is unknown
@@ -360,8 +358,8 @@ func resolveRulePriorities(known []*int) []int {
 // cannot represent an unknown element, and the one reader that does that —
 // userGroupScopeFromConditions, for user_and_groups — skips such a condition
 // itself. Treating maps as unknown here instead would defer every unrelated
-// validation (a TYPE_TAG rule missing tag_source, say) on any resource that
-// wires one sub-rule's metadata to an apply-time expression.
+// validation (the empty-tag_key warning on a non-EPA TYPE_TAG rule, say) on
+// any resource that wires one sub-rule's metadata to an apply-time expression.
 func accessRulesHasUnknown(v attr.Value) bool {
 	switch t := v.(type) {
 	case types.List:
@@ -459,9 +457,12 @@ func validateEnhancedSecuritySettingsConfig(data AccessPolicyResourceModel) diag
 	return diags
 }
 
-// validateTagRuleConfig returns diagnostics for any TYPE_TAG rule missing a
-// non-empty tag_source or tag_key. It is a pure function of the config model so
-// it can be unit tested without constructing a full tfsdk.Config.
+// epaTagSource is the only tag_source for which the policy engine reads an empty
+// tag_key as "values are EPA tag names"; the match is exact-case.
+const epaTagSource = "EPA"
+
+// validateTagRuleConfig warns on TYPE_TAG rules whose empty tag_key finds no device tag; it
+// never errors, since the API accepts these fields empty. Pure function for unit tests.
 func validateTagRuleConfig(data AccessPolicyResourceModel) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i, ar := range data.AccessRules {
@@ -470,21 +471,22 @@ func validateTagRuleConfig(data AccessPolicyResourceModel) diag.Diagnostics {
 				continue
 			}
 			rulePath := path.Root("access_rules").AtListIndex(i).AtName("rules").AtListIndex(j)
-			if isEmptyConfigString(rule.TagSource) {
-				diags.AddAttributeError(
-					rulePath.AtName("tag_source"),
-					"Missing tag_source for TYPE_TAG rule",
-					"tag_source must be set to a non-empty value when a rule's type is TYPE_TAG.",
-				)
-			}
-			if isEmptyConfigString(rule.TagKey) {
-				diags.AddAttributeError(
-					rulePath.AtName("tag_key"),
-					"Missing tag_key for TYPE_TAG rule",
-					"tag_key must be set to a non-empty value when a rule's type is TYPE_TAG.",
-				)
-			}
+			diags.Append(tagRuleDiagnostics(rule, rulePath)...)
 		}
+	}
+	return diags
+}
+
+// tagRuleDiagnostics warns when tag_key is empty and tag_source is known and not EPA;
+// unknown values produce no diagnostic.
+func tagRuleDiagnostics(rule RuleResourceModel, rulePath path.Path) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !rule.TagSource.IsUnknown() && rule.TagSource.ValueString() != epaTagSource && isEmptyConfigString(rule.TagKey) {
+		diags.AddAttributeWarning(
+			rulePath.AtName("tag_key"),
+			"Empty tag_key on TYPE_TAG rule",
+			"tag_key is empty and tag_source is not exactly \"EPA\" (case-sensitive). The policy engine uses an empty tag_key only for tag_source = \"EPA\" (values are then EPA tag names), so the policy engine finds no device tag for this rule: it does not match for OPERATOR_IN, OPERATOR_EQ and the other value operators, but matches every device for OPERATOR_NOT with non-empty values. Set tag_key, or use tag_source = \"EPA\" for EPA tags.",
+		)
 	}
 	return diags
 }

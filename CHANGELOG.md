@@ -62,12 +62,14 @@ keep the wording clear and user-facing.
   treated as unset), so the app produces the same SAML relay state as selecting
   the template in the SPA console.
 
-- **`citrixspa_access_policy`: `TYPE_TAG` rules are now validated at plan time.**
-  A rule with `type = "TYPE_TAG"` that omits (or sets to `""`) `tag_source` or
-  `tag_key` now fails during `terraform plan` with a clear error pointing at the
-  offending attribute, instead of being sent to the backend as an incomplete
-  tag rule. Non-tag rule types are unaffected and may continue to omit these
-  fields.
+- **`citrixspa_access_policy`: plan-time warning for `TYPE_TAG` rules with an empty `tag_key`.**
+  A rule with `type = "TYPE_TAG"`, an empty (or omitted) `tag_key` and a
+  `tag_source` other than `EPA` now produces a warning during `terraform plan`
+  pointing at `tag_key`: the policy engine uses an empty `tag_key` only for
+  `EPA` rules, so it finds no device tag for such a rule. The rule then does
+  not match for `OPERATOR_IN`, `OPERATOR_EQ` and the other value operators, but
+  matches every device for `OPERATOR_NOT` with non-empty `values`. The plan
+  still succeeds. Non-tag rule types are unaffected.
 
 - **`citrixspa_routing_domain`: a routing domain deleted outside Terraform now
   explains itself.** Deleting an application also deletes the backend routing
@@ -176,6 +178,9 @@ keep the wording clear and user-facing.
 
 ### Removed
 
+- **Resource-listing tool: removed the undocumented `-Id` parameter of `spa_manager.ps1`.** It never
+  produced a usable export: every id was written out as placeholder resources of every type, each
+  importing the same id. Use `-List` (narrowed with `-Enable`) or `terraform import` instead.
 - **`citrixspa_access_policy` and `citrixspa_access_policies` data sources: the
   `access_rules[].conditions[].user_and_groups` attribute has been removed.** Read
   user and group scope from `access_rules[].rules[]` entries with
@@ -200,6 +205,57 @@ keep the wording clear and user-facing.
 
 ### Fixed
 
+- **`citrixspa_access_policy`: `TYPE_TAG` rules no longer require `tag_source` and `tag_key` at plan time.**
+  Previous releases rejected a `TYPE_TAG` rule with an empty `tag_source` or
+  `tag_key`, although the API accepts both. This blocked the form the SPA
+  Console and REST API use for EPA rules (`tag_source = "EPA"`, `tag_key = ""`,
+  EPA tag names in `values`) and led to `tag_key = "EPA"`, which looks up a
+  device tag literally named `EPA`, so the rule did not match the listed EPA
+  tags and access was denied. The plan-time requirement is removed. See the
+  Added entry on the empty `tag_key` warning for the one remaining diagnostic.
+
+- **`citrixspa_application`: a failed create no longer adopts an existing application.**
+  When a create failed with HTTP 500, the provider searched for an application with the planned
+  name and type and saved a match to state as this resource. Nothing tied that application to the
+  failed request: a pre-existing application, one another user created at the same moment, or (in
+  earlier releases) a match found after an unrelated validation error could be bound to your
+  configuration, then overwritten by the next `apply` or deleted by `destroy`. The provider no longer
+  adopts anything after a failed create. When the failure means the application may still have been
+  created — any HTTP 5xx, or a timeout or dropped connection after the request was sent — the error
+  says so and suggests checking the SPA Console and using `terraform import`. Re-running `apply`
+  instead fails with a 409, because the service rejects duplicate application names.
+
+- **Resource-listing tool: discovery is now isolated from the working directory.** Discovery ran
+  `terraform apply` in the working directory, so a `spa_resources.tf` / `imports.tf` left by an
+  earlier `-List` was loaded into every query and its imports were executed, and the selected
+  workspace or backend applied to the queries. Each query now runs in a temporary directory inside the
+  working directory that holds only `provider.tf` and the query, with its own state, and reads only
+  the output it declares. Variable files, hidden `*.auto.tfvars` included, are passed in Terraform's own load order, and a relative
+  `TF_CLI_CONFIG_FILE` / `TF_PLUGIN_CACHE_DIR` still points into the working directory. `-List` still
+  runs `terraform init` in the working directory first, so a leftover `.tf` file there that does not
+  parse still fails the run.
+- **Resource-listing tool: a failed or partial discovery now fails.** If any enabled resource type
+  could not be listed (a wrong secret, a missing variable, a failed list query, unreadable output),
+  `-List` reported "completed successfully", exited 0 and wrote a config without that type. It now
+  exits 1, before `terraform init` when no resource type is enabled, and leaves `spa_resources.tf`,
+  `imports.tf` and the state untouched. A failed per-item detail query is unchanged: that item keeps
+  its list data.
+- **Resource-listing tool: generated files are replaced only when generation fully succeeds.** They
+  are written to a staging directory and moved into place only after `imports.tf` was written and
+  `spa_resources.tf` passed the HCL syntax check. Replacing both files and removing the old state is
+  all or nothing: if any step fails, the previous files and state are put back. If `-List` is killed
+  half-way through, the next `-List` (or `-Clean`) puts them back, and `-Plan` / `-Apply` refuse to run until it has. Two
+  `-List` / `-Clean` / `-Plan` / `-Apply` / `-Update` / `-Validate` runs in the same directory no longer
+  interfere: the second one fails at once.
+- **Resource-listing tool: `-List` always removes the saved `tfplan`, and clears the state of the
+  selected workspace.** A failed `-List` kept the old `tfplan`, which a later `-Apply` applied without
+  re-planning; and with a named workspace selected (including one named `Default`), the default
+  workspace's state was deleted instead of the selected one's. If the old state cannot be removed, `-List` now fails instead of
+  continuing. With a non-local backend the state is left alone and a warning is printed.
+- **Resource-listing tool: discovery no longer waits at a hidden prompt.** Discovery applies now use
+  `-input=false`, so a missing variable fails immediately instead of making the run look hung.
+- **Resource-listing tool: `-List -Enable apps` no longer adds an empty `citrixspa_hybrid_config`
+  data source.**
 - **`citrixspa_routing_domains` now returns every routing domain on tenants with more than 4000.**
   The SPA API returns at most 4000 routing domains per request, even when no `limit` is set, while
   `total` still reports the full count. The data source made a single request, so on larger tenants
@@ -257,19 +313,6 @@ keep the wording clear and user-facing.
   deleting an already-deleted resource still succeeds. Affects
   `citrixspa_application`, `citrixspa_access_policy`, `citrixspa_routing_domain`,
   `citrixspa_security_group` and `citrixspa_session_policy`.
-
-- **`citrixspa_application`: a failed create can no longer adopt an unrelated
-  existing application into your state.** When a create fails with an HTTP 500,
-  the provider searches for an application the service may have partially
-  created and, if it finds one matching the planned name and type, records it as
-  the resource. That recovery was triggered by looking for the text `status 500`
-  anywhere in the error message — which also quotes your own request back to
-  you. A create rejected for an unrelated reason (for example an application URL
-  containing the words `status 500`) could therefore start the search and bind a
-  pre-existing, unrelated application to your configuration, so a later
-  `terraform destroy` would delete it. Recovery is now triggered by the HTTP
-  status code, so it runs only on a genuine service error. Recovery after a real
-  HTTP 500 is unchanged.
 
 - **`citrixspa_application`: the `icon` attribute now tolerates a data-URI
   prefix and wrapped base64.** An icon supplied with a `data:image/...;base64,`
@@ -473,14 +516,6 @@ keep the wording clear and user-facing.
   `0`, which suppressed the service's ordering; omitted rules now receive a
   distinct, order-reflecting priority, assigned above the highest explicit
   priority in the policy (so all-omitted rules become `1, 2, 3, …`).
-- **`citrixspa_application`: orphaned-application recovery is no longer blocked
-  by the Console-owned `using_template` field.** During recovery after a partial
-  create, a candidate whose `using_template` was set by the Console is no longer
-  rejected when the configuration omitted that field, preventing a spurious
-  failure (and potential duplicate application). When `using_template` is set
-  explicitly in configuration, it is still honored as a discriminator so a
-  contradicting candidate is not adopted.
-
 - **`citrixspa_access_policy`: setting any `enhanced_security_settings` key no
   longer drifts forever with "Provider produced inconsistent result after apply
   ... new element '_browserV1' has appeared".** When a restrictions block carries
@@ -720,6 +755,137 @@ keep the wording clear and user-facing.
   values of the `certificate` and `certificatePassword` fields (matched by exact
   JSON field name) with `[REDACTED]` markers in the request debug log — the only
   path that carries them — while preserving all other fields for troubleshooting.
+
+- **Release builds now use a pinned, checksum-verified GoReleaser.** The release
+  pipeline that builds and signs the provider binaries now installs a fixed
+  GoReleaser version and checks it against a known SHA256 before running it,
+  rather than downloading the latest version at release time.
+
+- **The E2E cleanup script no longer builds a shell command from API-returned
+  resource IDs.** `e2e/cleanup.sh` previously spliced the IDs returned by the
+  API into a `bash -c` command line, so an ID containing quotes or `$(...)` could
+  run commands on the machine running the sweep. IDs are now passed as data, kept
+  out of curl's output format, and percent-encoded as a single URL path segment
+  for every resource type.
+
+- **Replaced a hard-coded vendor workspace ID with a placeholder in the Visual
+  Paradigm Online SAML template.** The `visual_paradigm_online` template's
+  `url`, SAML `audience`, and `assertion_url` hard-coded one specific vendor
+  workspace path (`/w/wwxizqnb/`), copied from a single tenant's catalog data
+  without turning the tenant identifier into a placeholder (CWE-1188). A
+  customer applying the template as-is would send their users' SAML assertions
+  to that workspace instead of their own. The workspace segment is now the
+  `<customer_id>` placeholder, matching the existing convention used
+  throughout this catalog; replace `<customer_id>` with your Visual Paradigm
+  Online workspace ID. If you copied this template before this change,
+  replace the `wwxizqnb` workspace segment in your configuration with your own
+  Visual Paradigm Online workspace ID. This fix covers the template only;
+  applications already created from the old template are not changed.
+
+- **Replaced cleartext `http://` application launch URLs with `https://` in
+  four SaaS templates (`screensteps`, `sharepoint`, `smarteru`,
+  `twentythree`).** These templates' `url` field used an unauthenticated
+  `http://` scheme, so the first launch request — before SSO completes — could
+  be intercepted or redirected by an on-path attacker to a phishing page
+  (CWE-319). The affected `url` values now use `https://`. If you copied one of
+  these four templates before this change, update your copy's `url` value to
+  `https://` manually. This fix covers the templates only; applications already
+  created from the old templates are not changed.
+
+- **Replaced hard-coded vendor tenant identifiers with placeholders in the
+  Rollbar and Runscope SAML templates.** The `rollbar` template's `url` and
+  `assertion_url` hard-coded the NetScaler/Citrix organization slug
+  (`netscaler`) in the SAML SP-initiated login and ACS paths, and the
+  `runscope` template's `relay_state` hard-coded a specific RelayState GUID
+  (`c67f4a1b-571e-4b15-8ff5-2b3cf2fa436d`) — both copied from one tenant's
+  catalog data without turning the tenant identifier into a placeholder
+  (CWE-1188). A customer applying either template as-is would send their
+  users' SAML assertions to that vendor tenant instead of their own. The
+  Rollbar segment is now the `<organization>` placeholder and the Runscope
+  value is now the `<relay-state-id>` placeholder, matching the existing
+  convention used throughout this catalog. If you copied either template
+  before this change, replace the `netscaler` segment (Rollbar) or the
+  `c67f4a1b-571e-4b15-8ff5-2b3cf2fa436d` value (Runscope) in your
+  configuration with your own vendor-provided value. This fix covers the
+  templates only; applications already created from the old templates are not
+  changed.
+
+- **Removed shared multi-tenant CDN wildcards from the Workday SaaS
+  template's related URLs and routing domains.** The `workday` template's
+  `related_urls` (and the corresponding `citrixspa_routing_domain` resources
+  bound to the application) included the shared Akamai CDN parent domains
+  `*.akamaiedge.net` and `*.akamaihd.net`, which are shared edge-server
+  infrastructure used by many unrelated Akamai customers, not Workday-owned
+  hostnames (CWE-183). Any site fronted by Akamai would match the Workday
+  application's access policy and routing instead of the customer's own web
+  or deny policy. Both wildcards — and their corresponding routing-domain
+  resources — have been removed from the template. If you copied this
+  template before this change, remove the `citrixspa_routing_domain.rd_workday_akamaiedge_net`
+  and `citrixspa_routing_domain.rd_workday_akamaihd_net` resources (and their
+  references in `related_urls` and `depends_on`) from your own configuration.
+  Routing domains are tenant-wide and keyed by FQDN, so deleting them also
+  removes `*.akamaiedge.net` and `*.akamaihd.net` for any other application in
+  your tenant that uses them. If anything else still needs them, remove them
+  from Terraform state instead of destroying them (`terraform state rm`, or a
+  `removed` block with `lifecycle { destroy = false }`).
+
+- **Replaced shared multi-tenant CDN wildcards in the ServiceNow SaaS
+  template with tenant-specific placeholders.** The `service_now` template's
+  `related_urls` (and the corresponding `citrixspa_routing_domain` resources
+  bound to the application) included the shared CDN parent domains
+  `*.akamaiedge.net`, `*.akamaihd.net` (Akamai) and `*.cloudflare.net`
+  (Cloudflare), which are shared edge infrastructure used by many unrelated
+  customers, not ServiceNow-owned hostnames (CWE-183). Any site fronted by
+  Akamai or Cloudflare would match the ServiceNow application's access policy
+  and routing instead of the customer's own web or deny policy. Each wildcard
+  is now a `<tenant-specific-host-or-*>` placeholder —
+  `<tenant-specific-host-or-*>.akamaiedge.net`,
+  `<tenant-specific-host-or-*>.akamaihd.net` and
+  `<tenant-specific-host-or-*>.cloudflare.net` — that you should replace with
+  the exact CDN hostname serving your own ServiceNow instance; the
+  ServiceNow-owned hostnames are unchanged. Replacing a placeholder with `*`
+  is possible but re-creates the over-broad shared-CDN scope (any Akamai- or
+  Cloudflare-fronted site would again get the ServiceNow application's policy
+  and routing), so choose it only as a deliberate, understood decision. If you
+  copied this template before this change, replace the
+  `citrixspa_routing_domain.rd_service_now_akamaiedge_net`,
+  `citrixspa_routing_domain.rd_service_now_akamaihd_net` and
+  `citrixspa_routing_domain.rd_service_now_cloudflare_net` resources (and
+  their references in `related_urls` and `depends_on`) with routing domains
+  for your own tenant-specific CDN hostnames, or remove them if you do not
+  need them.
+
+- **Replaced shared multi-tenant wildcards in the Microsoft Outlook SaaS
+  template with tenant-specific placeholders.** The `microsoft_outlook`
+  template's `related_urls` (and the corresponding `citrixspa_routing_domain`
+  resources bound to the application) included the shared Microsoft wildcards
+  `*.sharepoint.com`, `*.msedge.net`, `*.akamaized.net` and
+  `*.trafficmanager.net`, which are multi-tenant parent domains used by many
+  unrelated organizations, so the Outlook application's access policy and
+  routing also applied to other tenants' content (CWE-183). Each of the four
+  wildcards is now a `<tenant-specific-host-or-*>` placeholder:
+  `<tenant-specific-host-or-*>.sharepoint.com`,
+  `<tenant-specific-host-or-*>.msedge.net`,
+  `<tenant-specific-host-or-*>.akamaized.net` and
+  `<tenant-specific-host-or-*>.trafficmanager.net`. Replace each host
+  placeholder with the exact hostname your Outlook traffic uses; choosing `*`
+  for a host placeholder re-creates the over-broad shared scope, so do that
+  only as a deliberate decision. If you copied this template before this
+  change, replace the
+  `citrixspa_routing_domain.rd_microsoft_outlook_sharepoint_com`,
+  `citrixspa_routing_domain.rd_microsoft_outlook_msedge_net`,
+  `citrixspa_routing_domain.rd_microsoft_outlook_akamaized_net` and
+  `citrixspa_routing_domain.rd_microsoft_outlook_trafficmanager_net` resources
+  (and their references in `related_urls` and `depends_on`) with routing
+  domains for your own tenant hosts.
+
+- **Resource-discovery tool (`spa_manager.ps1`): resource ids and routing-domain
+  FQDNs written to `imports.tf` and to its single-item lookup queries are now
+  escaped.** A resource name or id containing quotes, backslashes or the `${` and
+  `%{` template markers is now written as literal text instead of being evaluated
+  by Terraform, and ids that end or start with a quote or apostrophe are no longer
+  truncated. `-List` now also checks the generated `imports.tf` for valid HCL and,
+  if it is rejected, fails and leaves the previous files in place.
 
 ## [1.1.0]
 
